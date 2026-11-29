@@ -72,6 +72,21 @@ createApp({
       catch (e) { error.value = e.message; }
       finally { pending.value = false; }
     }
+    function manualGain(s) {
+      if (!s?.config) return '';
+      return (s.active_gain_mode === 'manual' && s.streaming
+        ? s.active_manual_gain ?? s.config.manual_gain_tenths
+        : s.config.manual_gain_tenths) / 10;
+    }
+    const reportedGain = computed(() => state.value?.streaming
+      ? state.value.gains?.find(g => g.name === state.value.primary_gain_element)?.value
+      : null);
+    async function changeManualGain(input) {
+      if (Number.isFinite(input.valueAsNumber)) {
+        await command('SetManualGainTenths', Math.round(input.valueAsNumber * 10));
+      }
+      input.value = manualGain(state.value);
+    }
     async function tune() {
       if (tuningDisabled.value || isNarrowband.value) return;
       try { if (isAm.value) { await command('TuneAm', parseAmFrequency(frequency.value)); return; } const value = parseFrequency(frequency.value); frequency.value = formatFrequency(value); await command('TuneMhz', value); }
@@ -198,7 +213,7 @@ createApp({
       player, spectrum, spectrumLive, waterfall, constellation, constellationUpper, constellationFrame, current, station, config, logRows, logView, query, files,
       weatherIndex, weatherPlaying, weather, editPreset, deviceIndex, remoteHost, remotePort, remoteExtra,
       command, tune, step, toggleAudio, audioFailed, destructive, presetEdit, presetSave, selectDevice, applyRemote,
-      format, time, media, recordingUrl, db, digitalLocked, hdAvailable, receiverStatus, dropTab, dragStart: t => { dragTab = t; }, tabs,
+      format, time, media, recordingUrl, db, manualGain, changeManualGain, reportedGain, digitalLocked, hdAvailable, receiverStatus, dropTab, dragStart: t => { dragTab = t; }, tabs,
       resetLayout: () => { order.value = [...tabs]; localStorage.removeItem('rose-layout'); } };
   },
   template: `
@@ -254,7 +269,22 @@ createApp({
             <label v-if="isWeather" class="check"><input type="checkbox" :checked="state.weather_speech" :disabled="pending || seeking || !connected" @change="command('SetWeatherSpeech',$event.target.checked)">AI speech cleanup (all listeners)</label>
             <p v-if="state.recording" class="record-note">Recording HD{{state.recording.program+1}} · {{state.recording.seconds}} s. This channel stays fixed when you change what you listen to.</p>
           </section>
-          <section class="panel signal"><div class="panel-title"><span>SIGNAL QUALITY</span><span>{{({auto:'Automatic',manual:'Manual',hardware_agc:'Hardware AGC'})[state.active_gain_mode||config.gain_mode]}}</span></div><div class="signal-big">{{state.synced?db((state.mer_lower+state.mer_upper)/2):'—'}}<small>dB MER</small></div><div class="metric"><span>Lower sideband</span><b>{{db(state.mer_lower)}} dB</b></div><meter min="0" max="20" low="8" high="12" optimum="20" :value="state.mer_lower"></meter><div class="metric"><span>Upper sideband</span><b>{{db(state.mer_upper)}} dB</b></div><meter min="0" max="20" low="8" high="12" optimum="20" :value="state.mer_upper"></meter><div class="metric"><span>Bit error rate</span><b>{{state.ber?.toExponential(2)}}</b></div><div class="metric"><span>Tuner gain (readback)</span><b>{{db(state.gains?.find(g=>g.name===state.primary_gain_element)?.value)}} dB</b></div><p class="muted">{{!state.streaming?'Receiver idle.':state.active_gain_mode==='hardware_agc'?'Gain is controlled by the radio hardware.':state.active_gain_mode==='manual'?'Manual gain is active.':state.agc?.reason||'Waiting for automatic gain measurements.'}}</p></section>
+          <section class="panel signal">
+            <div class="panel-title"><span>SIGNAL QUALITY</span><span>{{({auto:'Automatic',manual:'Manual',hardware_agc:'Hardware AGC'})[state.active_gain_mode||config.gain_mode]}}</span></div>
+            <div class="metric"><span>Lower sideband MER</span><b>{{state.mer_lower==null?'—':db(state.mer_lower)+' dB'}}</b></div>
+            <meter v-if="state.mer_lower!=null" min="0" max="20" low="8" high="12" optimum="20" :value="state.mer_lower"></meter>
+            <div class="metric"><span>Upper sideband MER</span><b>{{state.mer_upper==null?'—':db(state.mer_upper)+' dB'}}</b></div>
+            <meter v-if="state.mer_upper!=null" min="0" max="20" low="8" high="12" optimum="20" :value="state.mer_upper"></meter>
+            <div class="metric"><span>Bit error rate</span><b>{{state.ber?.toExponential(2) ?? '—'}}</b></div>
+            <div class="metric"><span>{{state.primary_gain_element || 'Tuner'}} gain (driver reported)</span><b>{{reportedGain==null?'—':db(reportedGain)+' dB'}}</b></div>
+            <template v-if="state.input">
+              <div class="metric"><span>I/Q input level</span><b>{{state.input.rms_dbfs==null?'—':db(state.input.rms_dbfs)+' dBFS RMS'}}</b></div>
+              <div class="metric"><span>I/Q samples at full scale</span><b>{{state.input.rail_percent==null?'—':state.input.rail_percent.toFixed(2)+'%'}}</b></div>
+              <div class="metric"><span>SDR overruns</span><b>{{state.input.sdr_overruns ?? '—'}}</b></div>
+              <div class="metric"><span>Dropped decoder blocks</span><b>{{state.input.decoder_dropped_blocks}}</b></div>
+            </template>
+            <p v-if="state.streaming&&state.agc?.reason" class="muted">{{state.agc.reason}}</p>
+          </section>
           <section v-if="!isNarrowband&&!isAm" class="panel presets"><div class="panel-title"><span>YOUR PRESETS</span><span>{{config.preset_slot_count}} slots</span></div><div class="preset-grid"><div v-for="n in config.preset_slot_count" :key="n" class="preset"><button @click="config.presets[n-1]?.frequency_mhz?command('RecallPreset',n-1):command('SavePreset',n-1)" :disabled="tuningDisabled"><small>{{String(n).padStart(2,'0')}}</small><strong>{{config.presets[n-1]?.name||'Save current station'}}</strong><span v-if="config.presets[n-1]?.frequency_mhz">{{config.presets[n-1].frequency_mhz.toFixed(1)}} · HD{{config.presets[n-1].program+1}}</span></button><button class="edit" @click="presetEdit(n-1)" :aria-label="'Edit preset '+n">✎</button></div></div></section>
           <section class="panel mini-spectrum"><div class="panel-title"><span>SPECTRUM</span><button @click="active='Spectrum'">Expand ↗</button></div><canvas ref="spectrum" width="1024" height="220" aria-label="Live radio spectrum"></canvas><div class="axis"><span>−744 kHz</span><span>{{formatFrequency(state.frequency,state.band)}} {{isAm?'kHz':'MHz'}}</span><span>+744 kHz</span></div></section>
         </div>
@@ -288,7 +318,34 @@ createApp({
           <template v-else><label>Remote host<input v-model="remoteHost" maxlength="512"></label><label>Port<input v-model.number="remotePort" type="number" min="1" max="65535"></label><label v-if="config.sdr.transport==='soapy_remote'">Extra Soapy arguments<input v-model="remoteExtra" maxlength="512"></label><button @click="applyRemote" :disabled="pending">Apply remote connection</button></template>
           </fieldset><label>Frequency correction (PPM)<input type="number" min="-1000" max="1000" step=".1" :value="config.sdr.freq_correction_ppm" @change="command('SetSdrFreqCorrectionPpm',Number($event.target.value))"></label><label v-if="state.antennas.length">Antenna<select :value="state.active_antenna" @change="command('SetSdrAntenna',$event.target.value)"><option v-for="a in state.antennas" :value="a">{{a}}</option></select></label><button :disabled="state.source_managed" @click="destructive('ResetSdrConfig')">Reset SDR settings</button>
         </section>
-        <section class="panel"><div class="panel-title"><span>GAIN & RECEPTION</span></div><label v-if="!isNarrowband&&!isAm">Gain control<select :value="config.gain_mode" @change="command('SetGainMode',$event.target.value)"><option value="auto">Automatic (signal search)</option><option value="manual">Manual</option><option v-if="config.sdr.driver==='rtlsdr'" value="hardware_agc">Radio hardware AGC</option></select></label><label v-if="config.gain_mode==='manual'&&!state.am_direct_sampling">Tuner gain (dB)<input type="number" :min="state.primary_gain_min??-100" :max="state.primary_gain_max??100" step=".1" :value="config.manual_gain_tenths/10" @change="command('SetManualGainTenths',Math.round(Number($event.target.value)*10))"></label><label v-for="g in state.gains.filter(g=>g.name!==state.primary_gain_element)" v-show="config.gain_mode==='manual'&&!state.am_direct_sampling" :key="g.name">{{g.name}} (dB)<input type="number" :min="g.min" :max="g.max" :step="g.step||.1" :value="state.streaming?g.value:(config.sdr.gains[g.name]??g.value)" @change="command('SetSdrGainElement',{element:g.name,value_db:Number($event.target.value)})"></label><label v-if="config.gain_mode==='auto'">Advanced: AGC RMS target (dBFS, blank = device default)<input type="number" min="-30" max="-10" :value="config.agc_amp_target_dbfs_override" @change="command('SetAgcAmpTargetDbfs',$event.target.value===''?null:Number($event.target.value))"></label><button v-if="config.gain_mode==='auto'" @click="destructive('ClearGainCache')">Clear learned gain cache</button><p class="muted">Changing gain mode or the automatic target restarts reception briefly and stops any recording. Manual gain changes apply immediately; values snap to the radio’s supported steps. Active mode: {{state.active_gain_mode||'idle'}}.</p></section>
+        <section class="panel">
+          <div class="panel-title"><span>GAIN & RECEPTION</span></div>
+          <label v-if="!isNarrowband&&!isAm">Gain control
+            <select :value="config.gain_mode" @change="command('SetGainMode',$event.target.value)">
+              <option value="auto">Automatic (signal search)</option>
+              <option value="manual">Manual</option>
+              <option v-if="config.sdr.driver==='rtlsdr'" value="hardware_agc">Tuner hardware AGC</option>
+            </select>
+          </label>
+          <template v-if="config.gain_mode==='manual'&&!state.am_direct_sampling">
+            <label>{{state.primary_gain_element || 'Tuner'}} gain (dB)
+              <input type="number" :min="state.primary_gain_min ?? undefined" :max="state.primary_gain_max ?? undefined"
+                :step="state.primary_gain_step || .1" :value="manualGain(state)" @change="changeManualGain($event.target)">
+              <small v-if="state.primary_gain_min!=null">Range {{state.primary_gain_min}} to {{state.primary_gain_max}} dB</small>
+              <small v-else-if="!state.streaming">Start the receiver to read its gain range.</small>
+            </label>
+            <label v-for="g in state.gains.filter(g=>g.name!==state.primary_gain_element)" :key="g.name">{{g.name}} (dB)
+              <input type="number" :min="g.min" :max="g.max" :step="g.step||.1"
+                :value="state.streaming&&g.value!=null?g.value:(config.sdr.gains[g.name]??g.value)"
+                @change="Number.isFinite($event.target.valueAsNumber) && command('SetSdrGainElement',{element:g.name,value_db:$event.target.valueAsNumber})">
+            </label>
+          </template>
+          <label v-if="config.gain_mode==='auto'">Advanced: AGC RMS target (dBFS, blank = device default)
+            <input type="number" min="-30" max="-10" :value="config.agc_amp_target_dbfs_override" @change="command('SetAgcAmpTargetDbfs',$event.target.value===''?null:Number($event.target.value))">
+          </label>
+          <button v-if="config.gain_mode==='auto'" @click="destructive('ClearGainCache')">Clear learned gain cache</button>
+          <p class="muted">Changing gain mode or the automatic target restarts reception briefly and stops any recording. Manual gain changes apply immediately. Active mode: {{state.active_gain_mode||'idle'}}.</p>
+        </section>
         <section class="panel"><div class="panel-title"><span>AUDIO & ANALOG FALLBACK</span></div><label v-if="!isNarrowband">Reception mode<select :value="config.analog_fallback_mode" @change="command('SetAnalogFallbackMode',$event.target.value)"><option value="digital_only">Digital only</option><option value="automatic">Automatic HD / analog</option><option value="analog_only">Analog only</option></select></label><label v-if="!isNarrowband&&!isAm" class="check"><input type="checkbox" :checked="config.analog_fallback_stereo" @change="command('SetAnalogFallbackStereo',$event.target.checked)">Analog stereo</label><label v-if="!isNarrowband&&!isAm" class="check"><input type="checkbox" :checked="config.analog_fallback_rds_enabled" @change="command('SetAnalogFallbackRdsEnabled',$event.target.checked)">Decode RDS</label><label>Receiver volume (all listeners)<input type="range" min="0" max="1" step=".01" :value="config.volume" @change="command('SetVolume',Number($event.target.value))"></label><label class="check"><input type="checkbox" :checked="config.muted" @change="command('SetMute',$event.target.checked)">Mute receiver for all listeners</label><p class="muted">The Listen page's volume control affects only this browser. Analog settings may require a retune.</p></section>
         <section class="panel"><div class="panel-title"><span>DISPLAY & HISTORY</span></div><label class="check"><input type="checkbox" :checked="config.show_hd5_hd8" @change="command('SetShowHd5Hd8',$event.target.checked)">Show HD5–HD8</label><label>Preset slots<input type="number" min="1" max="48" :value="config.preset_slot_count" @change="command('SetPresetSlotCount',Number($event.target.value))"></label><label>Artwork tile limit<select :value="config.collage_max_tiles" @change="command('SetCollageTileCap',Number($event.target.value))"><option v-for="n in [8,16,32,64,128,256,512]" :value="n">{{n}}</option></select></label><label>Song log retention<select :value="config.play_log_retention_hours" @change="command('SetPlayLogRetention',Number($event.target.value))"><option v-for="n in [1,6,12,24,48,72,168]" :value="n">{{n}} hours</option></select></label><label class="check"><input type="checkbox" :checked="config.spectrum_smoothing_enabled" @change="command('SetSpectrumSmoothingEnabled',$event.target.checked)">Smooth spectrum</label><label>Smoothing alpha<input type="number" min=".1" max="1" step=".1" :value="config.spectrum_smoothing_alpha" @change="command('SetSpectrumSmoothingAlpha',Number($event.target.value))"></label><button @click="resetLayout">Reset workspace order</button></section>
         <section class="panel"><div class="panel-title"><span>RECORDING</span></div><label>Rotate files after (minutes)<input type="number" min="1" max="240" :value="config.recording_max_minutes" @change="command('SetRecordingMaxMinutes',Number($event.target.value))"></label><label class="check"><input type="checkbox" :checked="config.recording_subfolder_per_station" @change="command('SetRecordingSubfolderPerStation',$event.target.checked)">Group recordings into station folders</label><label>Output folder (beneath /data/recordings)<input :value="config.recording_dir||'/data/recordings'" @change="command('SetRecordingDir',$event.target.value)"></label><p class="muted">Recording stays locked to its original HD subchannel while you listen to another. Folders remain inside the persistent data mount and appear in the download library.</p></section>

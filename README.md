@@ -63,7 +63,7 @@ rather than reimplementing the decoder. The frontend exposes these capabilities:
 | Analog fallback | Digital / automatic / analog; stereo and RDS controls |
 | Station/SIS information | Call sign, slogans, messages, RDS, FCC link, location, program/data services, alerts |
 | Engineering information | Service mode, carrier offset, exciter/importer, broadcaster time, leap seconds, AM indicators, payload log |
-| Signal and AGC | MER per sideband, BER, gain, controller phase/reason/cache state; auto/manual/hardware gain |
+| Signal and AGC | MER per sideband, BER, I/Q level and sample loss, driver-reported gain, and automatic gain decisions |
 | Device settings | Discovery, device selection, per-element gains, antenna, PPM, gain-cache reset and RMS target |
 | Remote SDRs | SoapyRemote and rtl_tcp configuration |
 | Spectrum / waterfall | Browser canvas from the real upstream FFT tap; smoothing controls |
@@ -80,7 +80,21 @@ with fresh MER readings can trigger a one-step tuner gain trial. The controller
 tries lower gain first when available. It keeps the change if average BER falls
 by at least 25% and the weaker sideband's average MER drops by at most 1 dB.
 A failed trial restores the previous gain. Further trials are spaced by at
-least 30 seconds. The Signal Quality panel shows the decision and tuner readback.
+least 30 seconds. The Signal Quality panel shows the decision and driver-reported
+tuner gain when available.
+
+Manual gain uses the receiver's reported range. On radios with several gain
+stages, the settings show each stage individually. A native `rtl_tcp` connection
+can identify common tuners from the server's handshake, but the protocol does
+not report current gain.
+
+The waterfall shows FFT bin levels in dBFS. Use the two sideband MER readings
+and the bit error rate (BER) to compare HD decode quality. These readings clear
+when lock is lost or measurements stop arriving. **I/Q input level** and
+**I/Q samples at full scale** measure the decoder input across the captured
+bandwidth. Rising **SDR overruns** or **Dropped decoder blocks** point to gaps in
+sample delivery. These counters reset on retune and report only losses the
+receiver can observe.
 
 Analog FM uses the same **Automatic (signal search)** setting. Choose **Analog only**
 to optimize for FM, or **Automatic HD / analog** to give HD priority when it returns.

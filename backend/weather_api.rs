@@ -136,9 +136,7 @@ impl Nrsc5App {
         state["mer_lower"] = json!(0); state["mer_upper"] = json!(0); state["ber"] = json!(null);
         state["config"]["gain_mode"] = json!("manual");
         state["active_gain_mode"] = json!(if running {Some("manual")} else {None});
+        state["active_manual_gain"] = json!(null);
         state["config"]["analog_fallback_mode"] = json!("analog_only");
-        if let Some(w) = &self.wx_session {
-            state["gains"] = json!(w.sdr.gain_elements().iter().map(|g|json!({"name":g.name,"min":g.min_db,"max":g.max_db,"step":g.step_db,"value":g.current_db})).collect::<Vec<_>>());
-        }
     }
 }

@@ -65,6 +65,29 @@ impl Nrsc5App {
         self.play_log.save();
     }
 
+    fn apply_manual_gain_command(&mut self, command: &UiCommand) -> Result<(), String> {
+        match command {
+            UiCommand::SetManualGainTenths(tenths) => {
+                let tenths = match self.nrsc5.as_mut() {
+                    Some(nrsc5) => nrsc5.set_manual_gain_tenths(*tenths).map_err(|e| e.to_string())?,
+                    None => *tenths,
+                };
+                self.config.manual_gain_tenths = tenths;
+                self.app_state.manual_gain_tenths = tenths;
+            }
+            UiCommand::SetSdrGainElement { element, value_db } => {
+                if !value_db.is_finite() { return Err("Invalid gain".into()); }
+                let value_db = match self.nrsc5.as_mut() {
+                    Some(nrsc5) => nrsc5.set_sdr_gain_element(element, *value_db).map_err(|e| e.to_string())?,
+                    None => *value_db,
+                };
+                self.config.sdr.gains.insert(element.clone(), value_db);
+            }
+            _ => unreachable!("expected a manual gain command"),
+        }
+        Ok(())
+    }
+
     pub fn web_request(&mut self, request: serde_json::Value) -> serde_json::Value {
         use serde_json::json;
         if request["op"] == "command" && std::env::var_os("ROSE_SDR_BINDING").is_some()
@@ -143,13 +166,18 @@ impl Nrsc5App {
                     UiCommand::SetAgcAmpTargetDbfs(_) => true,
                     _ => false,
                 };
-                if matches!(&command, UiCommand::SetManualGainTenths(_) | UiCommand::SetSdrGainElement { .. })
-                    && self.config.gain_mode != crate::config::GainMode::Manual {
-                    return json!({"error": "Select Manual gain before changing gain values"});
+                if matches!(&command, UiCommand::SetManualGainTenths(_) | UiCommand::SetSdrGainElement { .. }) {
+                    if self.config.gain_mode != crate::config::GainMode::Manual {
+                        return json!({"error": "Select Manual gain before changing gain values"});
+                    }
+                    if let Err(error) = self.apply_manual_gain_command(&command) {
+                        return json!({"error": error});
+                    }
+                } else {
+                    if restart_gain { self.handle_command(UiCommand::Stop); }
+                    self.handle_command(command);
+                    if restart_gain { self.handle_command(UiCommand::Start); }
                 }
-                if restart_gain { self.handle_command(UiCommand::Stop); }
-                self.handle_command(command);
-                if restart_gain { self.handle_command(UiCommand::Start); }
                 self.web_save();
                 self.web_state()
             },
@@ -168,11 +196,28 @@ impl Nrsc5App {
         })).collect();
         let devices: Vec<_> = s.sdr_devices.iter().map(|d| json!({"driver": d.driver,
             "label": d.label, "serial": d.serial, "args": d.args_after_driver()})).collect();
-        let live_gains = self.nrsc5.as_ref().map(|n| n.sdr_gain_elements()).unwrap_or_default();
-        let gain_elements = if s.is_streaming { &live_gains } else { &s.sdr_gain_elements };
-        let profile = crate::sdr::profile::lookup(&self.config.sdr.driver);
+        let gain_elements = if let Some(w) = &self.wx_session {
+            w.sdr.gain_elements()
+        } else if s.is_streaming {
+            self.nrsc5.as_ref().map(|n| n.sdr_gain_elements()).unwrap_or_default()
+        } else {
+            s.sdr_gain_elements.clone()
+        };
+        let driver = self.wx_session.as_ref().map(|w| w.sdr.driver())
+            .or_else(|| self.nrsc5.as_ref().and_then(|n| n.sdr_driver()))
+            .unwrap_or(self.config.sdr.driver.as_str());
+        let primary = crate::sdr::primary_gain(driver, &gain_elements);
+        let active_gain_mode = self.nrsc5.as_ref().and_then(|n| n.active_gain_mode());
+        let active_manual_gain = self.nrsc5.as_ref().and_then(|n| n.active_manual_gain_tenths());
+        let hardware_agc = active_gain_mode == Some(crate::config::GainMode::HardwareAgc);
         let gains: Vec<_> = gain_elements.iter().map(|g| json!({"name": g.name,
-            "min": g.min_db, "max": g.max_db, "step": g.step_db, "value": g.current_db})).collect();
+            "min": g.min_db, "max": g.max_db, "step": g.step_db,
+            "value": (!hardware_agc || self.wx_session.is_some()).then_some(g.current_db).filter(|db| db.is_finite())})).collect();
+        let input = self.nrsc5.as_ref().and_then(|n| n.input_diagnostics());
+        let fresh = |at: Option<Instant>| s.is_streaming && s.currently_synced && self.retune_task.is_none()
+            && at.is_some_and(|t| t.elapsed() < Duration::from_secs(4));
+        let mer = fresh(self.mer_at);
+        let ber = fresh(self.ber_at);
         let art: Vec<_> = s.art_tiles.iter().map(|a| json!({"path": a.path,
             "hash": a.hash.to_string(), "count": a.count, "songs": a.songs, "album": a.album})).collect();
         let weather: Vec<_> = s.weather_frames.iter().map(|f| json!({"path": f.path,
@@ -185,15 +230,17 @@ impl Nrsc5App {
             "frequency": s.frequency_mhz, "selected": s.selected_program,
             "speaker": s.active_speaker, "programs": programs,
             "station": s.station_info, "stale": s.sync_data_stale(),
-            "mer_lower": s.mer_lower, "mer_upper": s.mer_upper, "ber": s.ber,
+            "mer_lower": mer.then_some(s.mer_lower), "mer_upper": mer.then_some(s.mer_upper),
+            "ber": ber.then_some(s.ber), "input": input,
             "gain": s.agc_db, "startup_seconds": s.startup_wait_s, "silence_seconds": s.silence_s,
             "config": self.config, "devices": devices, "gains": gains,
-            "primary_gain_element": profile.map(|p| p.agc_element),
-            "primary_gain_min": profile.and_then(|p| p.agc_tenths_table.first()).map(|v| *v as f32 / 10.0),
-            "primary_gain_max": profile.and_then(|p| p.agc_tenths_table.last()).map(|v| *v as f32 / 10.0),
+            "primary_gain_element": primary.map(|g| g.name.as_str()),
+            "primary_gain_min": primary.map(|g| g.min_db),
+            "primary_gain_max": primary.map(|g| g.max_db),
+            "primary_gain_step": primary.map(|g| g.step_db),
             "antennas": s.sdr_antennas, "active_antenna": s.active_antenna,
             "refreshing": s.sdr_devices_refresh_in_flight, "sdr_present": s.sdr_present,
-            "active_gain_mode": s.active_gain_mode, "active_manual_gain": s.active_manual_gain_tenths,
+            "active_gain_mode": active_gain_mode, "active_manual_gain": active_manual_gain,
             "agc": s.agc_snapshot.as_ref().map(|a| json!({"status": format!("{:?}", a.status),
                 "phase": format!("{:?}", a.phase), "gain": a.current_tenths as f32 / 10.0,
                 "best_mer": a.best_mer, "probes": a.probes_done, "cached": a.from_cache,

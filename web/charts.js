@@ -11,7 +11,7 @@ export function drawSpectrum(canvas, bins) {
   c.strokeStyle = '#294049'; c.lineWidth = 1;
   for (let y = 0; y < h; y += h / 5) { c.beginPath(); c.moveTo(0, y); c.lineTo(w, y); c.stroke(); }
   c.fillStyle = '#8aa2ad'; c.font = '12px monospace';
-  for (let i = 0; i < 5; i++) c.fillText(`${-20 - i * 20} dB`, 7, 14 + i * h / 5);
+  for (let i = 0; i < 5; i++) c.fillText(`${-20 - i * 20} dBFS`, 7, 14 + i * h / 5);
   c.strokeStyle = '#a7e8c5'; c.lineWidth = 1.5; c.beginPath();
   bins.forEach((v, i) => { const x = i * w / (bins.length - 1), y = h * (1 - Math.max(0, Math.min(1, (v + 120) / 100))); if (i) c.lineTo(x, y); else c.moveTo(x, y); });
   c.stroke(); c.lineTo(w, h); c.lineTo(0, h); c.closePath(); c.fillStyle = '#a7e8c516'; c.fill();

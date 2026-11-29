@@ -1,4 +1,4 @@
-"""ROSE-local post-equalization telemetry extension for pinned libnrsc5.
+"""ROSE-local reception and telemetry changes for pinned libnrsc5.
 
 This private event is not the proposed upstream API. Keep C and Rust payloads
 in sync; pointers are borrowed only for the synchronous callback duration.
@@ -56,6 +56,36 @@ def patch(root, backend=None):
 
         decode_push_pl_pu_s_t(''')
     source.write_text(text, encoding='utf-8')
+
+    frame_header = root / 'src/frame.h'
+    text = frame_header.read_text(encoding='utf-8')
+    text = replace_once(text, '    uint8_t buffer[MAX_PDU_LEN];',
+                        '    uint8_t buffer[MAX_PDU_LEN];\n    unsigned int bad_fm_headers;')
+    frame_header.write_text(text, encoding='utf-8')
+    frame_source = root / 'src/frame.c'
+    text = frame_source.read_text(encoding='utf-8')
+    text = replace_once(text, '    unsigned int audio_end = length;', '''    unsigned int audio_end = length;
+    const int fm_primary = lc == P1_LOGICAL_CHANNEL && length == MAX_PDU_LEN;''')
+    text = replace_once(text, '''            // go back to coarse sync if we fail to decode any audio packets in a P1 frame
+            if ((length == MAX_PDU_LEN || length == P1_PDU_LEN_AM) && offset == 0)
+                input_set_sync_state(st->input, SYNC_STATE_NONE);
+            return;
+        }
+
+        parse_header''', '''            // Discard the damaged frame. Allow an isolated FM header error
+            // without throwing away the OFDM timing and carrier lock.
+            if (offset == 0 && ((fm_primary && ++st->bad_fm_headers >= 2) ||
+                length == P1_PDU_LEN_AM))
+                input_set_sync_state(st->input, SYNC_STATE_NONE);
+            return;
+        }
+        if (fm_primary && offset == 0)
+            st->bad_fm_headers = 0;
+
+        parse_header''')
+    text = replace_once(text, 'void frame_reset(frame_t *st)\n{',
+                        'void frame_reset(frame_t *st)\n{\n    st->bad_fm_headers = 0;')
+    frame_source.write_text(text, encoding='utf-8')
 
 
 if __name__ == '__main__':

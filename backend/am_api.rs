@@ -51,10 +51,9 @@ impl Nrsc5App {
             "SetManualGainTenths" | "SetSdrGainElement" => {
                 if self.am_direct_sampling_mode() != 0 { return Some(json!({"error":"Tuner gain is unavailable in direct sampling mode"})); }
                 let Ok(command) = serde_json::from_value::<UiCommand>(c.clone()) else { return Some(json!({"error":"Invalid gain command"})); };
-                let saved = self.config.gain_mode;
-                self.config.gain_mode = crate::config::GainMode::Manual;
-                self.handle_command(command);
-                self.config.gain_mode = saved;
+                if let Err(error) = self.apply_manual_gain_command(&command) {
+                    return Some(json!({"error": error}));
+                }
             },
             "TuneMhz" | "RecallPreset" | "SavePreset" | "SetPreset" => return Some(json!({"error":"FM presets and tuning are available in the FM band"})),
             "SetGainMode" | "SetAgcAmpTargetDbfs" => return Some(json!({"error":"Broadcast AM currently uses manual RF gain"})),

@@ -2,6 +2,7 @@
 mod app;
 mod runtime;
 mod constellation;
+mod iq_input;
 mod art_cache;
 mod audio;
 mod collage;

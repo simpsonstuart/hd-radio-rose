@@ -9,6 +9,7 @@ RUN npm run build
 FROM rust:1.95-bookworm AS build
 ARG STUDIO_REF=61064d27fcb4e7a7a231b9f6aa546e59bee00084
 ARG NRSC5_REF=a5c09723b135327aeef157770caae9aebf597547
+ARG SOAPY_RTLSDR_REF=80c93fbe189def3ab68d47a6ad3f813f96d3cb99
 ARG MULTIMON_REF=b5f7d71c5e9b5a76093ba55c515968dc40f92804
 ARG DSDCC_REF=5809057a448f7069c981252100c41f3e3862599e
 ARG MBELIB_REF=9a04ed5c78176a9965f3d43f7aa1b1f5330e771f
@@ -22,6 +23,15 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libxcursor-dev libxinerama-dev libgl1-mesa-dev \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /src
+COPY scripts/patch-soapy-rtlsdr.py /build/patch-soapy-rtlsdr.py
+RUN git init soapy-rtl && git -C soapy-rtl fetch --depth 1 https://github.com/pothosware/SoapyRTLSDR.git "$SOAPY_RTLSDR_REF" \
+    && git -C soapy-rtl checkout --detach FETCH_HEAD \
+    && test "$(git -C soapy-rtl rev-parse HEAD)" = "$SOAPY_RTLSDR_REF" \
+    && python3 /build/patch-soapy-rtlsdr.py /src/soapy-rtl \
+    && cmake -S soapy-rtl -B /build/soapy-rtl -DCMAKE_BUILD_TYPE=Release \
+    && cmake --build /build/soapy-rtl -j2 \
+    && install -D /build/soapy-rtl/librtlsdrSupport.so \
+        "/build/soapy-rtl-runtime/lib/$(dpkg-architecture -qDEB_HOST_MULTIARCH)/SoapySDR/modules0.8/librtlsdrSupport.so"
 COPY backend/dmr.cpp /build/dmr.cpp
 RUN git init mbelib && git -C mbelib fetch --depth 1 https://github.com/szechyjs/mbelib.git "$MBELIB_REF" \
     && git -C mbelib checkout --detach FETCH_HEAD \
@@ -74,9 +84,13 @@ RUN cmake -S nrsc5 -B /build/nrsc5 -DCMAKE_BUILD_TYPE=Release \
     && cmake --build /build/nrsc5 --target nrsc5 -j 2 \
     && cp /build/nrsc5/src/libnrsc5.so /src/studio/bin/libnrsc5.so
 COPY scripts/test-constellation.c /build/test-constellation.c
+COPY scripts/test-nrsc5-lock.c /build/test-nrsc5-lock.c
 RUN cc -std=c11 -Wall -Wextra -Werror -I/src/nrsc5/include -I/src/nrsc5/src \
     -I/build/nrsc5/src -I/build/backend /build/test-constellation.c -lm -o /build/test-constellation \
     && /build/test-constellation
+RUN cc -std=c11 -I/src/nrsc5/include -I/src/nrsc5/src -I/build/nrsc5/src \
+    /build/test-nrsc5-lock.c /src/nrsc5/src/frame.c /src/nrsc5/src/rs_init.c /src/nrsc5/src/rs_decode.c \
+    -o /build/test-nrsc5-lock && /build/test-nrsc5-lock
 COPY scripts/patch-studio.py scripts/build-rds-replay.py scripts/test-rds-replay.py /build/scripts/
 COPY backend/ /build/backend/
 RUN python3 /build/scripts/build-rds-replay.py /src/studio/src/dsp/fm_analog.rs /build/rds-replay.rs \
@@ -95,6 +109,8 @@ RUN mkdir -p /sources/studio/.cargo /sources/nrsc5 /sources/faad2 \
     && tar --exclude=.git --exclude=target --exclude=bin --exclude=.cargo \
        -cf - . | tar -xf - -C /sources/studio \
     && cp -a /src/nrsc5/. /sources/nrsc5/ \
+    && mkdir -p /sources/soapy-rtlsdr \
+    && tar -C /src/soapy-rtl --exclude=.git -cf - . | tar -C /sources/soapy-rtlsdr -xf - \
     && mkdir /sources/dsdcc /sources/mbelib \
     && git -C /src/dsdcc archive HEAD | tar -x -C /sources/dsdcc \
     && git -C /src/mbelib archive HEAD | tar -x -C /sources/mbelib \
@@ -102,7 +118,7 @@ RUN mkdir -p /sources/studio/.cargo /sources/nrsc5 /sources/faad2 \
     && cp -a /src/multimon-ng /sources/multimon-ng && rm -rf /sources/multimon-ng/.git \
     && cp -a /build/nrsc5/faad2-prefix/src/faad2_external/. /sources/faad2/ \
     && rm -rf /sources/nrsc5/.git /sources/faad2/.git \
-    && printf 'STUDIO_REF=%s\nNRSC5_REF=%s\nMULTIMON_REF=%s\nRNNOISE_REF=%s\nDSDCC_REF=%s\nMBELIB_REF=%s\n' "$STUDIO_REF" "$NRSC5_REF" "$MULTIMON_REF" "$RNNOISE_REF" "$DSDCC_REF" "$MBELIB_REF" > /sources/versions.txt
+    && printf 'STUDIO_REF=%s\nNRSC5_REF=%s\nMULTIMON_REF=%s\nRNNOISE_REF=%s\nDSDCC_REF=%s\nMBELIB_REF=%s\nSOAPY_RTLSDR_REF=%s\n' "$STUDIO_REF" "$NRSC5_REF" "$MULTIMON_REF" "$RNNOISE_REF" "$DSDCC_REF" "$MBELIB_REF" "$SOAPY_RTLSDR_REF" > /sources/versions.txt
 COPY Dockerfile README.md LICENSE compose.yaml /sources/dx-studio/
 COPY container/ /sources/dx-studio/container/
 COPY scripts/ /sources/dx-studio/scripts/
@@ -121,10 +137,13 @@ RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-reco
     ca-certificates python3 nginx-light openssl \
     ffmpeg hdhomerun-config libasound2 libdbus-1-3 \
     libxkbcommon0 libwayland-client0 libx11-6 libx11-xcb1 libxcb1 \
-    libsoapysdr0.8 soapysdr-tools soapysdr0.8-module-rtlsdr \
+    libsoapysdr0.8 soapysdr-tools \
     soapysdr0.8-module-hackrf soapysdr0.8-module-remote \
     rtl-sdr hackrf usbutils libfftw3-single3 libopus0 \
     && rm -rf /var/lib/apt/lists/*
+COPY --from=build /build/soapy-rtl-runtime/lib/ /usr/lib/
+COPY --from=build /src/soapy-rtl/LICENSE.txt /usr/share/doc/dx-studio/SoapyRTLSDR-LICENSE.txt
+RUN SoapySDRUtil --info | grep '^Available factories.*rtlsdr'
 COPY --from=build /src/studio/target/release/nrsc5-studio /opt/nrsc5-studio/nrsc5-studio
 COPY --from=build /usr/local/lib/librose_dmr.so /usr/local/lib/libdsdcc.so* /usr/local/lib/libmbe.so* /usr/local/lib/
 RUN ldconfig

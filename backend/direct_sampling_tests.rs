@@ -31,4 +31,27 @@ mod direct_sampling_tests {
         }
         server.join().unwrap();
     }
+
+    #[test]
+    fn sets_hardware_agc_and_sends_the_rtl_tuner_maximum() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut socket, _) = listener.accept().unwrap();
+            socket.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+            socket.write_all(&[b'R', b'T', b'L', b'0', 0, 0, 0, 5, 0, 0, 0, 29]).unwrap();
+            let mut frame = [0_u8; 5];
+            for (opcode, value) in [(op::SET_GAIN_MODE, 0), (op::SET_GAIN_MODE, 1), (op::SET_TUNER_GAIN, 496)] {
+                socket.read_exact(&mut frame).unwrap();
+                assert_eq!(frame, encode_cmd(opcode, value));
+            }
+        });
+        let radio = RtlTcpSdr::open("127.0.0.1", port).unwrap();
+        let gains = radio.gain_elements();
+        assert_eq!((gains[0].min_db, gains[0].max_db), (0.0, 49.6));
+        assert!(gains[0].current_db.is_nan());
+        radio.set_hardware_agc(true).unwrap();
+        radio.set_gain_element("TUNER", 49.6).unwrap();
+        server.join().unwrap();
+    }
 }

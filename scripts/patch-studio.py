@@ -37,9 +37,64 @@ def patch_fm_audio(analog, adapter):
     return analog + "\n" + (adapter / "audio_quality.rs").read_text(encoding="utf-8")
 
 
+def patch_iq(root, adapter):
+    (root / "src/iq_input.rs").write_bytes((adapter / "iq_input.rs").read_bytes())
+    path = root / "src/sdr/mod.rs"
+    text = path.read_text(encoding="utf-8")
+    text = replace_once(text, "pub trait Sdr: Send + Sync {", """pub trait Sdr: Send + Sync {
+    fn input_overflows(&self) -> Option<usize> { None }
+
+    fn set_hardware_agc(&self, enabled: bool) -> Result<(), SdrError> {
+        if enabled {
+            return Err(SdrError::SoapyCall {
+                func: "set_gain_mode", detail: "Hardware AGC is unavailable for this device".into(),
+            });
+        }
+        Ok(())
+    }
+""")
+    text += "\n" + (adapter / "manual_gain.rs").read_text(encoding="utf-8")
+    path.write_text(text, encoding="utf-8")
+
+    path = root / "src/sdr/iq_bus.rs"
+    text = path.read_text(encoding="utf-8")
+    text = replace_once(text, "use std::sync::{Arc, Mutex};",
+                        "use std::sync::{Arc, Mutex};\nuse std::sync::atomic::{AtomicUsize, Ordering};")
+    text = replace_once(text, "subs: Mutex<Vec<Sender<Arc<[u8]>>>>,",
+                        "subs: Mutex<Vec<(Sender<Arc<[u8]>>, bool)>>,\n    decoder_drops: AtomicUsize,")
+    text = replace_once(text, "        let (tx, rx) = bounded(capacity);", """        self.subscribe_inner(capacity, false)
+    }
+
+    pub fn subscribe_decoder(&self, capacity: usize) -> Receiver<Arc<[u8]>> {
+        self.subscribe_inner(capacity, true)
+    }
+
+    pub fn decoder_drops(&self) -> usize {
+        self.decoder_drops.load(Ordering::Relaxed)
+    }
+
+    fn subscribe_inner(&self, capacity: usize, decoder: bool) -> Receiver<Arc<[u8]>> {
+        let (tx, rx) = bounded(capacity);""")
+    text = replace_once(text, ".push(tx);", ".push((tx, decoder));")
+    text = replace_once(text, "subs.retain(|tx| match", "subs.retain(|(tx, decoder)| match")
+    text = replace_once(text, "            Err(TrySendError::Full(_)) => true,", """            Err(TrySendError::Full(_)) => {
+                if *decoder {
+                    self.decoder_drops.fetch_add(1, Ordering::Relaxed);
+                }
+                true
+            },""")
+    text = replace_once(text, "        let slow = bus.subscribe(1); // never drained",
+                        """        let slow = bus.subscribe_decoder(1); // never drained
+        let _unused_observer = bus.subscribe(1);""")
+    text = replace_once(text, "        let mut fast_got = 0;",
+                        "        assert_eq!(bus.decoder_drops(), 99);\n        let mut fast_got = 0;")
+    path.write_text(text, encoding="utf-8")
+
+
 def patch(root, adapter=None):
     root = Path(root)
     adapter = Path(adapter or Path(__file__).resolve().parents[1] / "backend")
+    patch_iq(root, adapter)
     spectrum_path = root / "src/dsp/spectrum.rs"
     spectrum = spectrum_path.read_text(encoding="utf-8")
     spectrum = replace_once(spectrum, "            g.center_freq_hz = hz;", """            g.center_freq_hz = hz;
@@ -106,7 +161,11 @@ def patch(root, adapter=None):
     app += (adapter / "api.rs").read_text(encoding="utf-8")
     app = replace_once(app, "                let mhz = snap_fm_tune_mhz(mhz);", "                let mhz = if self.am_band { mhz } else { snap_fm_tune_mhz(mhz) };")
     app = replace_once(app, "                let nrsc5 = self.nrsc5.as_mut().unwrap();", "                let direct_sampling = self.am_direct_sampling_mode();\n                let nrsc5 = self.nrsc5.as_mut().unwrap();")
-    app = replace_once(app, "                let mhz = self.app_state.frequency_mhz;", "                nrsc5.am_mode = self.am_band;\n                nrsc5.direct_sampling = direct_sampling;\n                nrsc5.converter_hz = if self.am_band && self.am_converter { 125_000_000 } else { 0 };\n                let mhz = self.app_state.frequency_mhz;")
+    app = replace_once(app, "                let mhz = self.app_state.frequency_mhz;", """                nrsc5.am_mode = self.am_band;
+                nrsc5.direct_sampling = direct_sampling;
+                nrsc5.converter_hz = if self.am_band && self.am_converter { 125_000_000 } else { 0 };
+                nrsc5.manual_gain_elements = self.config.sdr.gains.clone();
+                let mhz = self.app_state.frequency_mhz;""")
     app = replace_once(app, "                    self.config.gain_mode,", "                    if self.am_band { crate::config::GainMode::Manual } else { self.config.gain_mode },")
     app = app.replace('(self.config.frequency_mhz * 10.0).round() as u32', '(self.config.frequency_mhz * if self.am_band { 1000.0 } else { 10.0 }).round() as u32 + if self.am_band { 10000 } else { 0 }')
     app = app.replace('(mhz * 10.0).round() as u32);', '(mhz * if self.am_band { 1000.0 } else { 10.0 }).round() as u32 + if self.am_band { 10000 } else { 0 });')
@@ -264,12 +323,78 @@ fn csv_field(s: &str) -> String {
             }
         }
 """)
+    soapy = replace_once(soapy, "{AtomicBool, Ordering}", "{AtomicBool, AtomicUsize, Ordering}")
+    soapy = replace_once(soapy, "    stop_flag: AtomicBool,", "    stop_flag: AtomicBool,\n    overflows: AtomicUsize,")
+    soapy = replace_once(soapy, "            stop_flag: AtomicBool::new(false),",
+                        "            stop_flag: AtomicBool::new(false),\n            overflows: AtomicUsize::new(0),")
+    soapy = replace_once(soapy, "impl Sdr for SoapySdr {", """impl Sdr for SoapySdr {
+    fn input_overflows(&self) -> Option<usize> {
+        Some(self.overflows.load(Ordering::Relaxed))
+    }
+
+    fn set_hardware_agc(&self, enabled: bool) -> Result<(), SdrError> {
+        if self.driver != "rtlsdr" && !enabled {
+            return Ok(()); // SDRplay is configured separately, HackRF has no AGC.
+        }
+        self.device.set_gain_mode(RX, CH, enabled).map_err(|e| SdrError::SoapyCall {
+            func: "set_gain_mode", detail: e.to_string(),
+        })
+    }
+""")
+    for loop in ["run_cs8_loop", "run_cs16_loop", "run_resample_loop"]:
+        soapy = replace_once(soapy, f"fn {loop}(\n", f"fn {loop}(\n    overflows: &AtomicUsize,\n")
+        soapy = replace_once(soapy, f"{loop}(&mut rx,", f"{loop}(&self.overflows, &mut rx,")
+    anchor = "                if is_overflow_error(&detail) {"
+    if soapy.count(anchor) != 3:
+        raise RuntimeError("Upstream Soapy overflow paths changed")
+    soapy = soapy.replace(anchor, anchor + "\n                    overflows.fetch_add(1, Ordering::Relaxed);")
+    begin = soapy.index("            // Query the aggregate gain range.")
+    end = soapy.index("            return vec![super::GainElement", begin)
+    soapy = soapy[:begin] + """            let Ok(range) = self.device.gain_range(RX, CH) else { return Vec::new(); };
+            let current = self.device.gain(RX, CH).unwrap_or(f64::NAN);
+""" + soapy[end:]
+    soapy = replace_once(soapy, ".gain_element(RX, CH, name.as_str())\n                .unwrap_or(0.0)",
+                        ".gain_element(RX, CH, name.as_str())\n                .unwrap_or(f64::NAN)")
+    begin = soapy.index("                // 1 dB is fine-grained")
+    end = soapy.index("                current_db: current,", begin)
+    soapy = soapy[:begin] + "                step_db: range.step,\n" + soapy[end:]
     soapy_path.write_text(soapy, encoding="utf-8")
     rtl_path = root / "src/sdr/rtltcp.rs"
     rtl = rtl_path.read_text(encoding="utf-8")
     rtl = replace_once(rtl, "        self.send_cmd(op::SET_FREQ, cfg.center_freq_hz)?;", '''        // rtl_tcp opcode 0x09 selects I/Q direct sampling; zero restores tuner mode.
         self.send_cmd(0x09, cfg.direct_sampling as u32)?;
         self.send_cmd(op::SET_FREQ, cfg.center_freq_hz)?;''')
+    rtl = replace_once(rtl, "impl Sdr for RtlTcpSdr {", """impl Sdr for RtlTcpSdr {
+    fn set_hardware_agc(&self, enabled: bool) -> Result<(), SdrError> {
+        self.send_cmd(op::SET_GAIN_MODE, u32::from(!enabled))
+    }
+""")
+    begin = rtl.index("        // R820T(2) is the only tuner")
+    end = rtl.index("\n    }", begin)
+    rtl = rtl[:begin] + """        // rtl_tcp only returns tuner ID and gain count. Use the standard
+        // librtlsdr table when both identify it unambiguously.
+        let table: &[i32] = match self.dongle.tuner_type {
+            1 => &[-10, 15, 40, 65, 90, 115, 140, 165, 190, 215, 240, 290, 340, 420],
+            2 => &[-99, -40, 71, 179, 192],
+            3 => &[-99, -73, -65, -63, -60, -58, -54, 58, 61, 63, 65, 67, 68, 70, 71,
+                   179, 181, 182, 184, 186, 188, 191, 197],
+            5 | 6 => R820T_GAIN_TABLE_TENTHS,
+            _ => &[],
+        };
+        if table.len() == self.dongle.gain_count as usize { table } else { &[] }""" + rtl[end:]
+    begin = rtl.index("        // Surface a single synthetic `TUNER`")
+    end = rtl.index("        vec![GainElement", begin)
+    rtl = rtl[:begin] + """        let table = self.gain_table_tenths();
+        let (Some(min), Some(max)) = (table.first(), table.last()) else { return Vec::new(); };
+        let min_db = f64::from(*min) / 10.0;
+        let max_db = f64::from(*max) / 10.0;
+""" + rtl[end:]
+    rtl = replace_once(rtl, "current_db: (min_db + max_db) / 2.0,",
+                       "current_db: f64::NAN, // rtl_tcp has no tuner gain readback.")
+    rtl = replace_once(rtl, "        self.set_tuner_gain_tenths(tenths)\n    }", """        let snapped = self.gain_table_tenths().iter().copied()
+            .min_by_key(|gain| gain.abs_diff(tenths)).unwrap_or(tenths);
+        self.set_tuner_gain_tenths(snapped)
+    }""")
     rtl += "\n" + (adapter / "direct_sampling_tests.rs").read_text(encoding="utf-8")
     rtl_path.write_text(rtl, encoding="utf-8")
 
@@ -339,6 +464,122 @@ fn csv_field(s: &str) -> String {
     ffi = ffi_path.read_text(encoding="utf-8")
     ffi = replace_once(ffi, "pub struct Nrsc5Process {", "pub struct Nrsc5Process {\n    pub am_mode: bool,\n    pub converter_hz: u32,\n    pub direct_sampling: i32,")
     ffi = replace_once(ffi, "        Ok(Self {", "        Ok(Self {\n            am_mode: false, converter_hz: 0, direct_sampling: 0,")
+    ffi = replace_once(ffi, "    iq_bus: Option<Arc<IqBus>>,", """    iq_bus: Option<Arc<IqBus>>,
+    input_level: Arc<Mutex<Option<crate::iq_input::InputLevel>>>,
+    pub manual_gain_elements: std::collections::BTreeMap<String, f64>,""")
+    ffi = replace_once(ffi, "            iq_bus: None,", """            iq_bus: None,
+            input_level: Default::default(),
+            manual_gain_elements: Default::default(),""")
+    ffi = replace_once(ffi, "    /// Snapshot the live SDR's reported gain elements.", """    pub fn sdr_driver(&self) -> Option<&str> {
+        self.sdr.as_ref().map(|sdr| sdr.driver())
+    }
+
+    pub fn input_diagnostics(&self) -> Option<serde_json::Value> {
+        let bus = self.iq_bus.as_ref()?;
+        let sdr = self.sdr.as_ref()?;
+        let level = self.input_level.lock().ok().and_then(|value| *value).filter(|v| v.fresh());
+        Some(serde_json::json!({
+            "rms_dbfs": level.map(|v| v.rms_dbfs),
+            "rail_percent": level.map(|v| v.rail_percent),
+            "decoder_dropped_blocks": bus.decoder_drops(),
+            "sdr_overruns": sdr.input_overflows(),
+        }))
+    }
+
+    /// Snapshot the live SDR's reported gain elements.""")
+    begin = ffi.index("    /// Apply a manual per-element gain")
+    end = ffi.index("    /// Apply a frequency-correction PPM", begin)
+    ffi = ffi[:begin] + """    pub fn set_sdr_gain_element(&mut self, name: &str, db: f64) -> Result<f64, SdrError> {
+        let db = if let Some(sdr) = &self.sdr {
+            let gains = sdr.gain_elements();
+            let gain = gains.iter().find(|g| g.name == name).ok_or_else(|| SdrError::SoapyCall {
+                func: "set_gain", detail: format!("No gain element named {name}"),
+            })?;
+            let db = crate::sdr::bounded_gain(gain, db)?;
+            sdr.set_gain_element(name, db)?;
+            db
+        } else {
+            db
+        };
+        self.manual_gain_elements.insert(name.to_string(), db);
+        Ok(db)
+    }
+
+    pub fn set_manual_gain_tenths(&mut self, tenths: i32) -> Result<i32, SdrError> {
+        let tenths = match &self.sdr {
+            Some(sdr) => apply_manual_gain(sdr.as_ref(), tenths)?,
+            None => tenths,
+        };
+        self.last_manual_gain_tenths = Some(tenths);
+        Ok(tenths)
+    }
+
+""" + ffi[end:]
+    ffi = replace_once(ffi, "fn map_sdrplay_gain_to_ifgr(", """fn apply_manual_gain(sdr: &dyn Sdr, tenths: i32) -> Result<i32, SdrError> {
+    let gains = sdr.gain_elements();
+    let Some(element) = crate::sdr::primary_gain(sdr.driver(), &gains) else {
+        // Some remote tuners expose no gain range. Preserve absolute gain writes.
+        sdr.set_tuner_gain_tenths(tenths)?;
+        return Ok(tenths);
+    };
+    let db = crate::sdr::bounded_gain(element, f64::from(tenths) / 10.0)?;
+    sdr.set_gain_element(&element.name, db)?;
+    let applied = sdr.gain_elements().into_iter().find(|g| g.name == element.name)
+        .map(|g| g.current_db).filter(|db| (element.min_db..=element.max_db).contains(db))
+        .unwrap_or(db);
+    Ok((applied * 10.0).round() as i32)
+}
+
+fn map_sdrplay_gain_to_ifgr(""")
+    begin = ffi.index("        // Open + configure a fresh SDR for this stream.")
+    end = ffi.index("        // Pick the backend based on transport:", begin)
+    ffi = ffi[:begin] + ffi[end:]
+    ffi = replace_once(ffi, "        // ----- AGC controller", """        let manual_gain_tenths = if self.direct_sampling == 0 {
+            sdr.set_hardware_agc(gain_mode == GainMode::HardwareAgc)?;
+            if gain_mode == GainMode::Manual {
+                let gains = sdr.gain_elements();
+                let primary = crate::sdr::primary_gain(sdr.driver(), &gains);
+                for element in &gains {
+                    if primary.is_some_and(|g| g.name == element.name) { continue; }
+                    if let Some(&db) = self.manual_gain_elements.get(&element.name) {
+                        sdr.set_gain_element(&element.name, crate::sdr::bounded_gain(element, db)?)?;
+                    }
+                }
+                apply_manual_gain(sdr.as_ref(), manual_gain_tenths)?
+            } else {
+                manual_gain_tenths
+            }
+        } else {
+            manual_gain_tenths
+        };
+
+        // ----- AGC controller""")
+    begin = ffi.index("        // Subscribe to the shared bus before")
+    end = ffi.index("        let (shutdown_tx, shutdown_rx)", begin)
+    ffi = ffi[:begin] + "        let bus_rx = iq_bus.subscribe_decoder(crate::iq_input::HD_QUEUE_BLOCKS);\n" + ffi[end:]
+    begin = ffi.index("        let iq_thread = std::thread::spawn(move || {")
+    end = ffi.index("                StreamControl::Continue", begin)
+    ffi = ffi[:begin] + """        self.input_level = Default::default();
+        let input_level = self.input_level.clone();
+        let iq_thread = std::thread::spawn(move || {
+            let mut blocks = crate::iq_input::IqBlocks::default();
+            let period = std::time::Duration::from_millis(100);
+            let mut last_measurement = std::time::Instant::now() - period;
+            let run_res = sdr_for_thread.run_stream(&mut |bytes| {
+                blocks.push(bytes, |block| {
+                    bus_for_sdr.publish(block);
+                    if let Some(tap) = &spectrum_tap {
+                        tap.feed(block);
+                    }
+                    let now = std::time::Instant::now();
+                    if now.duration_since(last_measurement) >= period {
+                        last_measurement = now;
+                        if let Ok(mut level) = input_level.try_lock() {
+                            *level = Some(crate::iq_input::InputLevel::measure(block, now));
+                        }
+                    }
+                });
+""" + ffi[end:]
     ffi = replace_once(ffi, "session.set_mode(Mode::Fm)?;", "session.set_mode(if self.am_mode { Mode::Am } else { Mode::Fm })?;")
     ffi = ffi.replace('center_freq_hz: (frequency_mhz * 1_000_000.0) as u32,', 'center_freq_hz: (frequency_mhz as f64 * 1_000_000.0).round() as u32 + self.converter_hz,')
     ffi = replace_once(ffi, "                    let analog_stereo = analog_fallback_stereo;", "                    let am_mode = self.am_mode;\n                    let analog_stereo = analog_fallback_stereo;")
@@ -361,13 +602,10 @@ fn csv_field(s: &str) -> String {
                                     }
                                     if hd_owns {
                                         batch.clear();""")
-    ffi = replace_once(ffi, "        let _ = apply_agc_action(sdr, &profile, &action);", '''        apply_agc_action(sdr, &profile, &action).ok_or_else(|| SdrError::SoapyCall {
-            func: "set_manual_gain", detail: "Driver rejected gain or gain element unavailable; see receiver log".into(),
-        })?;''')
     if ffi.count("direct_sampling: 0,") != 3:
         raise RuntimeError("Upstream direct sampling configuration changed")
     ffi = ffi.replace("                    direct_sampling: 0,", "                    direct_sampling: self.direct_sampling,")
-    ffi = ffi.replace("                    initial_gain_tenths,", "                    initial_gain_tenths: if self.direct_sampling != 0 { None } else { initial_gain_tenths },")
+    ffi = ffi.replace("                    initial_gain_tenths,", "                    initial_gain_tenths: None,")
     # A rejected probe must never be judged or cached as an applied gain.
     write = "let _ = apply_agc_action(&sdr_for_agc, &agc_profile, &action);"
     if ffi.count(write) != 2:
@@ -380,15 +618,39 @@ fn csv_field(s: &str) -> String {
                             break;
                         }""")
     ffi_path.write_text(ffi, encoding="utf-8")
-    # Surface driver rejection instead of silently accepting ineffective controls.
     app_path = root / "src/app.rs"
     app = app_path.read_text(encoding="utf-8")
-    app = replace_once(app, '                            eprintln!("[gain] hot-apply failed: {e}");',
-                      '                            eprintln!("[gain] hot-apply failed: {e}");\n                            self.app_state.nrsc5_status = format!("Gain change failed: {e}");')
-    app = replace_once(app, "                    let _ = nrsc5.set_sdr_gain_element(&element, value_db);", '''                    if let Err(e) = nrsc5.set_sdr_gain_element(&element, value_db) {
-                        self.app_state.nrsc5_status = format!("Gain change failed: {e}");
-                        eprintln!("[gain] {e}");
-                    }''')
+    begin = app.index("            UiCommand::SetManualGainTenths(tenths) => {")
+    end = app.index("            UiCommand::SetAnalogFallbackMode", begin)
+    app = app[:begin] + """            UiCommand::SetManualGainTenths(tenths) => {
+                match self.apply_manual_gain_command(&UiCommand::SetManualGainTenths(tenths)) {
+                    Ok(()) => save_config(&self.config),
+                    Err(e) => self.app_state.nrsc5_status = format!("Gain change failed: {e}"),
+                }
+            }
+""" + app[end:]
+    begin = app.index("            UiCommand::SetSdrGainElement { element, value_db } => {")
+    end = app.index("            UiCommand::SetSdrFreqCorrectionPpm", begin)
+    app = app[:begin] + """            UiCommand::SetSdrGainElement { element, value_db } => {
+                match self.apply_manual_gain_command(&UiCommand::SetSdrGainElement { element, value_db }) {
+                    Ok(()) => save_config(&self.config),
+                    Err(e) => self.app_state.nrsc5_status = format!("Gain change failed: {e}"),
+                }
+            }
+""" + app[end:]
+    app = replace_once(app, "pub struct Nrsc5App {", """pub struct Nrsc5App {
+    mer_at: Option<Instant>,
+    ber_at: Option<Instant>,""")
+    app = replace_once(app, "        let mut app = Self {", """        let mut app = Self {
+            mer_at: None,
+            ber_at: None,""")
+    app = replace_once(app, "                self.app_state.currently_synced = true;", """                self.mer_at = None;
+                self.ber_at = None;
+                self.app_state.currently_synced = true;""")
+    app = replace_once(app, "            NrscEvent::Mer { lower, upper } => {", """            NrscEvent::Mer { lower, upper } => {
+                self.mer_at = Some(Instant::now());""")
+    app = replace_once(app, "            NrscEvent::Ber { cber } => {", """            NrscEvent::Ber { cber } => {
+                self.ber_at = Some(Instant::now());""")
     app_path.write_text(app, encoding="utf-8")
 
 
