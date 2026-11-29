@@ -240,18 +240,26 @@ impl Nrsc5App {
             "primary_gain_step": primary.map(|g| g.step_db),
             "antennas": s.sdr_antennas, "active_antenna": s.active_antenna,
             "refreshing": s.sdr_devices_refresh_in_flight, "sdr_present": s.sdr_present,
-            "active_gain_mode": active_gain_mode, "active_manual_gain": active_manual_gain,
-            "agc": s.agc_snapshot.as_ref().map(|a| json!({"status": format!("{:?}", a.status),
-                "phase": format!("{:?}", a.phase), "gain": a.current_tenths as f32 / 10.0,
-                "best_mer": a.best_mer, "probes": a.probes_done, "cached": a.from_cache,
-                "reason": a.last_reason, "seconds_since_change": a.last_change_at.elapsed().as_secs_f32()})),
-            "recording": s.recording.as_ref().map(|r| json!({"program": r.program,
-                "seconds": r.started_at.elapsed().as_secs(), "path": r.output_path})),
-            "art": art, "blocked_art": s.art_blocklist_count,
-            "traffic": s.traffic_map_path, "traffic_updated": s.traffic_map_last_updated_hhmmss,
-            "weather": weather, "weather_updated": s.weather_map_last_updated_hhmmss,
-            "payload": payload, "last_event": s.last_event
+            "active_gain_mode": active_gain_mode, "active_manual_gain": active_manual_gain
         });
+        // Serialize the remaining fields separately to keep the macro expansion shallow.
+        state["agc"] = json!(s.agc_snapshot.as_ref().map(|a| json!({
+            "status": format!("{:?}", a.status), "phase": format!("{:?}", a.phase),
+            "gain": a.current_tenths as f32 / 10.0, "best_mer": a.best_mer,
+            "probes": a.probes_done, "cached": a.from_cache, "reason": a.last_reason,
+            "seconds_since_change": a.last_change_at.elapsed().as_secs_f32()
+        })));
+        state["recording"] = json!(s.recording.as_ref().map(|r| json!({
+            "program": r.program, "seconds": r.started_at.elapsed().as_secs(), "path": r.output_path
+        })));
+        state["art"] = json!(art);
+        state["blocked_art"] = json!(s.art_blocklist_count);
+        state["traffic"] = json!(s.traffic_map_path);
+        state["traffic_updated"] = json!(s.traffic_map_last_updated_hhmmss);
+        state["weather"] = json!(weather);
+        state["weather_updated"] = json!(s.weather_map_last_updated_hhmmss);
+        state["payload"] = json!(payload);
+        state["last_event"] = json!(s.last_event);
         self.weather_state(&mut state);
         self.am_state(&mut state);
         state["source_managed"] = json!(std::env::var_os("ROSE_SDR_BINDING").is_some());
