@@ -49,6 +49,7 @@ def patch_iq(root, adapter):
     text = path.read_text(encoding="utf-8")
     text = replace_once(text, "pub trait Sdr: Send + Sync {", """pub trait Sdr: Send + Sync {
     fn input_overflows(&self) -> Option<usize> { None }
+    fn reported_capture_rate(&self) -> Option<f64> { None }
     fn manual_gain_steps_tenths(&self) -> &[i32] { &[] }
 
     fn set_hardware_agc(&self, enabled: bool) -> Result<(), SdrError> {
@@ -76,7 +77,7 @@ enum Subscriber {
 
 /// Single-source, fan-out byte bus""")
     text = replace_once(text, "subs: Mutex<Vec<Sender<Arc<[u8]>>>>,",
-                        "subs: Mutex<Vec<(Sender<Arc<[u8]>>, Subscriber)>>,\n    decoder_drops: AtomicUsize,\n    analog_drops: AtomicUsize,")
+                        "subs: Mutex<Vec<(Sender<Arc<[u8]>>, Subscriber)>>,\n    decoder_drops: AtomicUsize,\n    decoder_queue_peak: AtomicUsize,\n    analog_drops: AtomicUsize,")
     text = replace_once(text, "        let (tx, rx) = bounded(capacity);", """        self.subscribe_inner(capacity, Subscriber::Observer)
     }
 
@@ -86,6 +87,10 @@ enum Subscriber {
 
     pub fn decoder_drops(&self) -> usize {
         self.decoder_drops.load(Ordering::Relaxed)
+    }
+
+    pub fn decoder_queue_peak(&self) -> usize {
+        self.decoder_queue_peak.load(Ordering::Relaxed)
     }
 
     pub fn subscribe_analog(&self, capacity: usize) -> Receiver<Arc<[u8]>> {
@@ -100,9 +105,18 @@ enum Subscriber {
         let (tx, rx) = bounded(capacity);""")
     text = replace_once(text, ".push(tx);", ".push((tx, subscriber));")
     text = replace_once(text, "subs.retain(|tx| match", "subs.retain(|(tx, subscriber)| match")
+    text = replace_once(text, "            Ok(()) => true,", """            Ok(()) => {
+                if matches!(subscriber, Subscriber::Hd) {
+                    self.decoder_queue_peak.fetch_max(tx.len(), Ordering::Relaxed);
+                }
+                true
+            },""")
     text = replace_once(text, "            Err(TrySendError::Full(_)) => true,", """            Err(TrySendError::Full(_)) => {
                 match subscriber {
-                    Subscriber::Hd => { self.decoder_drops.fetch_add(1, Ordering::Relaxed); }
+                    Subscriber::Hd => {
+                        self.decoder_queue_peak.fetch_max(tx.capacity().unwrap_or(0), Ordering::Relaxed);
+                        self.decoder_drops.fetch_add(1, Ordering::Relaxed);
+                    }
                     Subscriber::Analog => { self.analog_drops.fetch_add(1, Ordering::Relaxed); }
                     Subscriber::Observer => {}
                 }
@@ -113,7 +127,7 @@ enum Subscriber {
         let _slow_analog = bus.subscribe_analog(2);
         let _unused_observer = bus.subscribe(1);""")
     text = replace_once(text, "        let mut fast_got = 0;",
-                        "        assert_eq!(bus.decoder_drops(), 99);\n        assert_eq!(bus.analog_drops(), 98);\n        let mut fast_got = 0;")
+                        "        assert_eq!(bus.decoder_drops(), 99);\n        assert_eq!(bus.analog_drops(), 98);\n        assert_eq!(bus.decoder_queue_peak(), 1);\n        let mut fast_got = 0;")
     path.write_text(text, encoding="utf-8")
 
 
@@ -428,6 +442,14 @@ fn csv_field(s: &str) -> String {
         eprintln!("[sdr] driver={} capture={} sps decoder={} sps resample={}",
             self.driver, device_rate, cfg.sample_rate_sps, resample.is_some());
 ''' + soapy[end:]
+    soapy = replace_once(soapy, "    resample_rates: Mutex<Option<(f64, f64)>>,",
+                        "    resample_rates: Mutex<Option<(f64, f64)>>,\n    reported_capture_rate: Mutex<Option<f64>>,")
+    soapy = replace_once(soapy, "            resample_rates: Mutex::new(None),",
+                        "            resample_rates: Mutex::new(None),\n            reported_capture_rate: Mutex::new(None),")
+    soapy = replace_once(soapy, "        let actual_rate = self.device.sample_rate(RX, CH).unwrap_or(-1.0);", """        let actual_rate = self.device.sample_rate(RX, CH).unwrap_or(-1.0);
+        if let Ok(mut rate) = self.reported_capture_rate.lock() {
+            *rate = (actual_rate.is_finite() && actual_rate > 0.0).then_some(actual_rate);
+        }""")
     anchor = "        // Stash the resample plan so `run_stream` can pick it up."
     soapy = replace_once(soapy, anchor, '''        if self.driver == "hackrf" {
             self.device.set_bandwidth(RX, CH, 1_750_000.0)
@@ -535,6 +557,10 @@ fn csv_field(s: &str) -> String {
 
     fn input_overflows(&self) -> Option<usize> {
         Some(self.overflows.load(Ordering::Relaxed))
+    }
+
+    fn reported_capture_rate(&self) -> Option<f64> {
+        self.reported_capture_rate.lock().ok().and_then(|rate| *rate)
     }
 
     fn set_hardware_agc(&self, enabled: bool) -> Result<(), SdrError> {
@@ -674,10 +700,10 @@ fn csv_field(s: &str) -> String {
     ffi = replace_once(ffi, "pub struct Nrsc5Process {", "pub struct Nrsc5Process {\n    pub am_mode: bool,\n    pub converter_hz: u32,\n    pub direct_sampling: i32,")
     ffi = replace_once(ffi, "        Ok(Self {", "        Ok(Self {\n            am_mode: false, converter_hz: 0, direct_sampling: 0,")
     ffi = replace_once(ffi, "    iq_bus: Option<Arc<IqBus>>,", """    iq_bus: Option<Arc<IqBus>>,
-    input_level: Arc<Mutex<Option<crate::iq_input::InputLevel>>>,
+    input_metrics: Arc<Mutex<Option<(crate::iq_input::InputLevel, crate::iq_input::IqTimingSnapshot)>>>,
     pub manual_gain_elements: std::collections::BTreeMap<String, f64>,""")
     ffi = replace_once(ffi, "            iq_bus: None,", """            iq_bus: None,
-            input_level: Default::default(),
+            input_metrics: Default::default(),
             manual_gain_elements: Default::default(),""")
     ffi = replace_once(ffi, "    /// Snapshot the live SDR's reported gain elements.", """    pub fn sdr_driver(&self) -> Option<&str> {
         self.sdr.as_ref().map(|sdr| sdr.driver())
@@ -690,13 +716,27 @@ fn csv_field(s: &str) -> String {
     pub fn input_diagnostics(&self) -> Option<serde_json::Value> {
         let bus = self.iq_bus.as_ref()?;
         let sdr = self.sdr.as_ref()?;
-        let level = self.input_level.lock().ok().and_then(|value| *value).filter(|v| v.fresh());
+        let metrics = self.input_metrics.lock().ok().and_then(|value| *value);
+        let level = metrics.map(|(level, _)| level).filter(|level| level.fresh());
+        let timing = metrics.map(|(_, timing)| timing);
+        let age = metrics.map(|(level, _)| level.age_ms());
         Some(serde_json::json!({
             "rms_dbfs": level.map(|v| v.rms_dbfs),
             "rail_percent": level.map(|v| v.rail_percent),
             "decoder_dropped_blocks": bus.decoder_drops(),
+            "decoder_queue_peak_blocks": bus.decoder_queue_peak(),
+            "decoder_queue_capacity_blocks": crate::iq_input::HD_QUEUE_BLOCKS,
+            "decoder_rate_hz": crate::iq_input::DECODER_SAMPLE_RATE,
+            "reported_capture_rate_hz": sdr.reported_capture_rate(),
             "analog_dropped_blocks": bus.analog_drops(),
             "sdr_overruns": sdr.input_overflows(),
+            "snapshot_age_ms": age,
+            "received_iq_pairs": timing.map(|v| v.received_pairs),
+            "delivered_iq_pairs_per_second": timing.and_then(|v| v.delivered_pairs_per_second),
+            "callback_gaps_over_100ms": timing.map(|v| v.callback_gaps_over_100ms),
+            "last_long_gap_ms": timing.and_then(|v| v.last_long_gap_ms),
+            "last_long_gap_age_ms": timing.and_then(|v| v.last_long_gap_age_ms).zip(age)
+                .map(|(gap_age, snapshot_age)| gap_age + snapshot_age),
         }))
     }
 
@@ -776,23 +816,25 @@ fn map_sdrplay_gain_to_ifgr(""")
     ffi = ffi[:begin] + "        let bus_rx = iq_bus.subscribe_decoder(crate::iq_input::HD_QUEUE_BLOCKS);\n" + ffi[end:]
     begin = ffi.index("        let iq_thread = std::thread::spawn(move || {")
     end = ffi.index("                StreamControl::Continue", begin)
-    ffi = ffi[:begin] + """        self.input_level = Default::default();
-        let input_level = self.input_level.clone();
+    ffi = ffi[:begin] + """        self.input_metrics = Default::default();
+        let input_metrics = self.input_metrics.clone();
         let iq_thread = std::thread::spawn(move || {
             let mut blocks = crate::iq_input::IqBlocks::default();
+            let mut timing = crate::iq_input::IqTiming::default();
             let period = std::time::Duration::from_millis(100);
             let mut last_measurement = std::time::Instant::now() - period;
             let run_res = sdr_for_thread.run_stream(&mut |bytes| {
+                let now = std::time::Instant::now();
+                timing.observe(bytes.len(), now);
                 blocks.push(bytes, |block| {
                     bus_for_sdr.publish(block);
                     if let Some(tap) = &spectrum_tap {
                         tap.feed(block);
                     }
-                    let now = std::time::Instant::now();
                     if now.duration_since(last_measurement) >= period {
                         last_measurement = now;
-                        if let Ok(mut level) = input_level.try_lock() {
-                            *level = Some(crate::iq_input::InputLevel::measure(block, now));
+                        if let Ok(mut metrics) = input_metrics.try_lock() {
+                            *metrics = Some((crate::iq_input::InputLevel::measure(block, now), timing.snapshot(now)));
                         }
                     }
                 });
@@ -802,6 +844,9 @@ fn map_sdrplay_gain_to_ifgr(""")
         let analog_rx = if analog_runtime_enabled || decode_rds {
             Some(bus.subscribe_analog(64))""")
     ffi = ffi.replace('center_freq_hz: (frequency_mhz * 1_000_000.0) as u32,', 'center_freq_hz: (frequency_mhz as f64 * 1_000_000.0).round() as u32 + self.converter_hz,')
+    if ffi.count("sample_rate_sps: 1_488_375,") != 2:
+        raise RuntimeError("Upstream NRSC-5 input rates changed")
+    ffi = ffi.replace("sample_rate_sps: 1_488_375,", "sample_rate_sps: crate::iq_input::DECODER_SAMPLE_RATE,")
     ffi = replace_once(ffi, "            let agc_ctrl = AgcController::new(profile.agc_tenths_table, agc_cfg);", """            let mut agc_ctrl = AgcController::new(profile.agc_tenths_table, agc_cfg);
             agc_ctrl.set_analog_only(!self.am_mode && analog_fallback_mode == crate::config::AnalogFallbackMode::AnalogOnly);""")
     ffi = replace_once(ffi, "        let analog_enabled = analog_runtime_enabled;\n", "")
@@ -900,14 +945,22 @@ fn map_sdrplay_gain_to_ifgr(""")
             }
 """ + app[end:]
     app = replace_once(app, "pub struct Nrsc5App {", """pub struct Nrsc5App {
+    hd_lock_events: std::collections::VecDeque<serde_json::Value>,
     mer_at: Option<Instant>,
     ber_at: Option<Instant>,""")
     app = replace_once(app, "        let mut app = Self {", """        let mut app = Self {
+            hd_lock_events: Default::default(),
             mer_at: None,
             ber_at: None,""")
     app = replace_once(app, "                self.app_state.currently_synced = true;", """                self.mer_at = None;
                 self.ber_at = None;
                 self.app_state.currently_synced = true;""")
+    app = replace_once(app, "                self.app_state.station_info.sync_psmi = Some(psmi);", """                self.app_state.station_info.sync_psmi = Some(psmi);
+                self.record_hd_lock(true);""")
+    app = replace_once(app, "            NrscEvent::LostSync => {", """            NrscEvent::LostSync => {
+                if self.app_state.currently_synced {
+                    self.record_hd_lock(false);
+                }""")
     app = replace_once(app, "            NrscEvent::Mer { lower, upper } => {", """            NrscEvent::Mer { lower, upper } => {
                 self.mer_at = Some(Instant::now());""")
     app = replace_once(app, "            NrscEvent::Ber { cber } => {", """            NrscEvent::Ber { cber } => {

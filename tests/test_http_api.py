@@ -77,6 +77,14 @@ class HttpTests(unittest.TestCase):
             self.assertEqual(json.loads(body), frame)
             call.assert_called_once_with({'op': 'constellation'})
 
+    def test_hd_diagnostics_returns_receiver_history(self):
+        history = {'lock_events': [{'event': 'lost', 'at_unix_ms': 1000}]}
+        with patch.object(gateway, 'rpc', return_value=history) as call:
+            status, body = self.request('GET', '/api/hd-diagnostics')
+            self.assertEqual(status, 200)
+            self.assertEqual(json.loads(body), history)
+            call.assert_called_once_with({'op': 'hd-diagnostics'})
+
     def test_alert_settings_api_and_origin_protection(self):
         payload = json.dumps({'counties':['053077'], 'include_tests':False})
         headers = {'Content-Type':'application/json'}

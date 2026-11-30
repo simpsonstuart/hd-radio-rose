@@ -119,6 +119,11 @@ impl Nrsc5App {
             },
             "state" => self.web_state(),
             "log" => json!({"entries": self.play_log.entries()}),
+            "hd-diagnostics" => json!({
+                "version": env!("CARGO_PKG_VERSION"),
+                "captured_at_unix_ms": chrono::Utc::now().timestamp_millis(),
+                "lock_events": self.hd_lock_events,
+            }),
             "constellation" => crate::constellation::snapshot(
                 self.app_state.is_streaming && self.app_state.currently_synced
                 && !self.is_narrowband() && self.retune_task.is_none()),
@@ -184,6 +189,46 @@ impl Nrsc5App {
             },
             _ => json!({"error": "Unknown operation"}),
         }
+    }
+
+    fn record_hd_lock(&mut self, locked: bool) {
+        const HISTORY_LIMIT: usize = 24;
+        if self.am_band || self.is_narrowband() || !self.app_state.is_streaming || self.retune_task.is_some() {
+            return;
+        }
+        let Some(receiver) = self.nrsc5.as_ref() else { return; };
+        let state = &self.app_state;
+        let recent = |at: Option<Instant>| at.filter(|at| at.elapsed() < Duration::from_secs(4));
+        let mer_age_ms = recent(self.mer_at).map(|at| at.elapsed().as_millis() as u64);
+        let ber_age_ms = recent(self.ber_at).map(|at| at.elapsed().as_millis() as u64);
+        let gain_mode = receiver.active_gain_mode();
+        let agc = state.agc_snapshot.as_ref().filter(|_| gain_mode == Some(crate::config::GainMode::Auto));
+        let gain_db = match gain_mode {
+            Some(crate::config::GainMode::Manual) => receiver.active_manual_gain_tenths().map(|gain| gain as f32 / 10.0),
+            Some(crate::config::GainMode::Auto) => Some(state.agc_db),
+            _ => None,
+        };
+        if self.hd_lock_events.len() >= HISTORY_LIMIT {
+            self.hd_lock_events.pop_front();
+        }
+        self.hd_lock_events.push_back(serde_json::json!({
+            "at_unix_ms": chrono::Utc::now().timestamp_millis(),
+            "event": if locked { "locked" } else { "lost" },
+            "frequency_mhz": state.frequency_mhz,
+            "carrier_offset_hz": state.station_info.sync_freq_offset_hz,
+            "service_mode": state.station_info.sync_psmi,
+            "mer_lower_db": mer_age_ms.map(|_| state.mer_lower),
+            "mer_upper_db": mer_age_ms.map(|_| state.mer_upper),
+            "mer_age_ms": mer_age_ms,
+            "ber": ber_age_ms.map(|_| state.ber),
+            "ber_age_ms": ber_age_ms,
+            "driver": receiver.sdr_driver(),
+            "transport": self.config.sdr.transport,
+            "gain_mode": gain_mode,
+            "gain_db": gain_db,
+            "last_auto_gain_change_age_ms": agc.map(|a| a.last_change_at.elapsed().as_millis() as u64),
+            "input": receiver.input_diagnostics(),
+        }));
     }
 
     fn web_state(&self) -> serde_json::Value {

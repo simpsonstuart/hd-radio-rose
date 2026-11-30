@@ -99,6 +99,18 @@ bandwidth. Rising **SDR overruns** or **Dropped decoder blocks** point to gaps i
 sample delivery. These counters reset on retune and report only losses the
 receiver can observe.
 
+For repeating FM HD dropouts, open **Spectrum → Download HD diagnostics** after
+several cycles. The JSON holds the latest 24 lock transitions in the running
+receiver, with millisecond timestamps, the latest MER/BER available at the
+transition, carrier offset, gain mode, and sample-delivery counters. The decoder
+input queue holds 128 blocks (about 350 ms). Its peak depth and dropped-block
+count show whether that buffer was under pressure. Long callback gaps flag
+delayed delivery, which can include normal driver batching. Reported capture
+rate is the SDR driver's readback where available. Measured delivery rate is
+post-resampling throughput over roughly one second, so it can reflect batching
+and is unsuitable for measuring oscillator error. The decoder expects
+1,488,375 complex samples per second on its CU8 input.
+
 Analog FM uses the same **Automatic (signal search)** setting. Choose **Analog only**
 to optimize for FM, or **Automatic HD / analog** to give HD priority when it returns.
 During sustained hiss the app tests one hardware gain step, usually upward if the
@@ -222,6 +234,7 @@ proxy should preserve the Host header and avoid buffering `/audio.mp3`.
 | `GET /api/state` | Receiver, station, program, device, artwork, map and config snapshot |
 | `GET /api/spectrum` | FFT bins, generation, sample rate, center frequency |
 | `GET /api/constellation` | Latest measured sideband I/Q pairs, modulation, generation, sample age and availability |
+| `GET /api/hd-diagnostics` | Recent FM HD lock transitions and receiver input diagnostics |
 | `GET /api/log`, `/api/log.csv` | History JSON / CSV download |
 | `GET /api/recordings` | Downloadable recording listing |
 | `GET /api/recording?name=…` | Confined `.opus` download |
