@@ -111,6 +111,13 @@ post-resampling throughput over roughly one second, so it can reflect batching
 and is unsuitable for measuring oscillator error. The decoder expects
 1,488,375 complex samples per second on its CU8 input.
 
+For FM HD, the bundled decoder backports
+[upstream PCI matching](https://github.com/theori-io/nrsc5/pull/528).
+It can correct up to four errors in the frame-control codeword. Recognizable
+control bits let the decoder retain synchronization through a damaged audio
+header and resume when valid audio returns. An unrecognizable control word in
+the primary FM frame triggers reacquisition.
+
 Analog FM uses the same **Automatic (signal search)** setting. Choose **Analog only**
 to optimize for FM, or **Automatic HD / analog** to give HD priority when it returns.
 During sustained hiss the app tests one hardware gain step, usually upward if the

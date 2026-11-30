@@ -13,6 +13,63 @@ def replace_once(text, before, after):
     return text.replace(before, after, 1)
 
 
+def patch_fm_frame_control(root):
+    # Backport the FM PCI matching from upstream nrsc5 PR 528
+    # (326d491d702e4cbcb9af65bd7398eba1c26018fa).
+    source = root / 'src/frame.c'
+    text = source.read_text(encoding='utf-8')
+    text = replace_once(text, '#define MAX_AUDIO_PACKETS 64', '''#define PCI_RESERVED_CW5 0x8D338D
+#define PCI_RESERVED_CW6 0xD8D338
+#define PCI_RESERVED_CW7 0x634CE3
+#define PCI_MAX_ERRORS 4
+
+#define MAX_AUDIO_PACKETS 64''')
+    text = replace_once(text, '''            // go back to coarse sync if we fail to decode any audio packets in a P1 frame
+            if ((length == MAX_PDU_LEN || length == P1_PDU_LEN_AM) && offset == 0)''', '''            // FM synchronization is checked using PCI in frame_push().
+            if (length == P1_PDU_LEN_AM && offset == 0)''')
+    anchor = 'void frame_push(frame_t *st, uint8_t *bits, size_t length, logical_channel_t lc)'
+    text = replace_once(text, anchor, '''static int match_fm_pci(unsigned int received, unsigned int *match)
+{
+    static const unsigned int codewords[] = {
+        PCI_AUDIO, PCI_AUDIO_OPP, PCI_AUDIO_FIXED, PCI_AUDIO_FIXED_OPP, PCI_FIXED,
+        PCI_RESERVED_CW5, PCI_RESERVED_CW6, PCI_RESERVED_CW7,
+    };
+
+    for (size_t i = 0; i < sizeof(codewords) / sizeof(codewords[0]); i++)
+    {
+        unsigned int errors = 0;
+        for (unsigned int diff = received ^ codewords[i]; diff; diff &= diff - 1)
+            errors++;
+        if (errors <= PCI_MAX_ERRORS)
+        {
+            *match = codewords[i];
+            return 1;
+        }
+    }
+    return 0;
+}
+
+''' + anchor)
+    text = replace_once(text, '''    st->pci = header;
+    frame_process(st, ptr - st->buffer, lc);''', '''    if (length == P1_FRAME_LEN_FM || length == P3_FRAME_LEN_MP3_MP11 || length == P3_FRAME_LEN_MP2)
+    {
+        if (!match_fm_pci(header, &header))
+        {
+            if (lc == P1_LOGICAL_CHANNEL)
+                input_set_sync_state(st->input, SYNC_STATE_NONE);
+            return;
+        }
+
+        // A reserved codeword is recognizable but has no supported payload.
+        if (header == PCI_RESERVED_CW5 || header == PCI_RESERVED_CW6 || header == PCI_RESERVED_CW7)
+            return;
+    }
+
+    st->pci = header;
+    frame_process(st, ptr - st->buffer, lc);''')
+    source.write_text(text, encoding='utf-8')
+
+
 def patch(root, backend=None):
     root = Path(root)
     backend = Path(backend or Path(__file__).resolve().parents[1] / 'backend')
@@ -57,35 +114,7 @@ def patch(root, backend=None):
         decode_push_pl_pu_s_t(''')
     source.write_text(text, encoding='utf-8')
 
-    frame_header = root / 'src/frame.h'
-    text = frame_header.read_text(encoding='utf-8')
-    text = replace_once(text, '    uint8_t buffer[MAX_PDU_LEN];',
-                        '    uint8_t buffer[MAX_PDU_LEN];\n    unsigned int bad_fm_headers;')
-    frame_header.write_text(text, encoding='utf-8')
-    frame_source = root / 'src/frame.c'
-    text = frame_source.read_text(encoding='utf-8')
-    text = replace_once(text, '    unsigned int audio_end = length;', '''    unsigned int audio_end = length;
-    const int fm_primary = lc == P1_LOGICAL_CHANNEL && length == MAX_PDU_LEN;''')
-    text = replace_once(text, '''            // go back to coarse sync if we fail to decode any audio packets in a P1 frame
-            if ((length == MAX_PDU_LEN || length == P1_PDU_LEN_AM) && offset == 0)
-                input_set_sync_state(st->input, SYNC_STATE_NONE);
-            return;
-        }
-
-        parse_header''', '''            // Discard the damaged frame. Allow an isolated FM header error
-            // without throwing away the OFDM timing and carrier lock.
-            if (offset == 0 && ((fm_primary && ++st->bad_fm_headers >= 2) ||
-                length == P1_PDU_LEN_AM))
-                input_set_sync_state(st->input, SYNC_STATE_NONE);
-            return;
-        }
-        if (fm_primary && offset == 0)
-            st->bad_fm_headers = 0;
-
-        parse_header''')
-    text = replace_once(text, 'void frame_reset(frame_t *st)\n{',
-                        'void frame_reset(frame_t *st)\n{\n    st->bad_fm_headers = 0;')
-    frame_source.write_text(text, encoding='utf-8')
+    patch_fm_frame_control(root)
 
 
 if __name__ == '__main__':
