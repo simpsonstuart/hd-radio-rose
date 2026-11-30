@@ -43,6 +43,7 @@ def patch_iq(root, adapter):
     text = path.read_text(encoding="utf-8")
     text = replace_once(text, "pub trait Sdr: Send + Sync {", """pub trait Sdr: Send + Sync {
     fn input_overflows(&self) -> Option<usize> { None }
+    fn manual_gain_steps_tenths(&self) -> &[i32] { &[] }
 
     fn set_hardware_agc(&self, enabled: bool) -> Result<(), SdrError> {
         if enabled {
@@ -324,10 +325,27 @@ fn csv_field(s: &str) -> String {
         }
 """)
     soapy = replace_once(soapy, "{AtomicBool, Ordering}", "{AtomicBool, AtomicUsize, Ordering}")
+    soapy = replace_once(soapy, "    stop_flag: AtomicBool,", "    manual_gain_steps: Vec<i32>,\n    stop_flag: AtomicBool,")
+    soapy = replace_once(soapy, """        let serial = device
+            .hardware_info()
+            .ok()
+            .and_then(|info| info.get("serial").map(String::from));""", """        let hardware_info = device.hardware_info().ok();
+        let serial = hardware_info.as_ref().and_then(|info| info.get("serial")).map(String::from);
+        let mut manual_gain_steps: Vec<i32> = hardware_info.as_ref()
+            .and_then(|info| info.get("rose_tuner_gains_tenths"))
+            .unwrap_or_default().split(',').filter_map(|step| step.parse().ok()).collect();
+        manual_gain_steps.sort_unstable();
+        manual_gain_steps.dedup();""")
+    soapy = replace_once(soapy, "            stop_flag: AtomicBool::new(false),",
+                        "            manual_gain_steps,\n            stop_flag: AtomicBool::new(false),")
     soapy = replace_once(soapy, "    stop_flag: AtomicBool,", "    stop_flag: AtomicBool,\n    overflows: AtomicUsize,")
     soapy = replace_once(soapy, "            stop_flag: AtomicBool::new(false),",
                         "            stop_flag: AtomicBool::new(false),\n            overflows: AtomicUsize::new(0),")
     soapy = replace_once(soapy, "impl Sdr for SoapySdr {", """impl Sdr for SoapySdr {
+    fn manual_gain_steps_tenths(&self) -> &[i32] {
+        &self.manual_gain_steps
+    }
+
     fn input_overflows(&self) -> Option<usize> {
         Some(self.overflows.load(Ordering::Relaxed))
     }
@@ -365,6 +383,10 @@ fn csv_field(s: &str) -> String {
         self.send_cmd(0x09, cfg.direct_sampling as u32)?;
         self.send_cmd(op::SET_FREQ, cfg.center_freq_hz)?;''')
     rtl = replace_once(rtl, "impl Sdr for RtlTcpSdr {", """impl Sdr for RtlTcpSdr {
+    fn manual_gain_steps_tenths(&self) -> &[i32] {
+        self.gain_table_tenths()
+    }
+
     fn set_hardware_agc(&self, enabled: bool) -> Result<(), SdrError> {
         self.send_cmd(op::SET_GAIN_MODE, u32::from(!enabled))
     }
@@ -474,6 +496,10 @@ fn csv_field(s: &str) -> String {
         self.sdr.as_ref().map(|sdr| sdr.driver())
     }
 
+    pub fn manual_gain_steps_tenths(&self) -> &[i32] {
+        self.sdr.as_ref().map_or(&[], |sdr| sdr.manual_gain_steps_tenths())
+    }
+
     pub fn input_diagnostics(&self) -> Option<serde_json::Value> {
         let bus = self.iq_bus.as_ref()?;
         let sdr = self.sdr.as_ref()?;
@@ -523,6 +549,9 @@ fn csv_field(s: &str) -> String {
         return Ok(tenths);
     };
     let db = crate::sdr::bounded_gain(element, f64::from(tenths) / 10.0)?;
+    let db = sdr.manual_gain_steps_tenths().iter().copied()
+        .min_by_key(|gain| gain.abs_diff((db * 10.0).round() as i32))
+        .map_or(db, |gain| f64::from(gain) / 10.0);
     sdr.set_gain_element(&element.name, db)?;
     let applied = sdr.gain_elements().into_iter().find(|g| g.name == element.name)
         .map(|g| g.current_db).filter(|db| (element.min_db..=element.max_db).contains(db))

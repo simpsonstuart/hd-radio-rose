@@ -1,5 +1,5 @@
 import { defineAsyncComponent, createApp, ref, computed, onMounted, onUnmounted, watch, nextTick } from 'vue';
-import { receiverUrl, tabs, media, recordingUrl, db, groupPlays, layoutRead, formatFrequency, weatherChannels, fmChannel, parseFrequency, parseAmFrequency, digitalLocked, hdAvailable, receiverStatus } from './model.js';
+import { receiverUrl, tabs, media, recordingUrl, db, groupPlays, layoutRead, formatFrequency, weatherChannels, fmChannel, parseFrequency, parseAmFrequency, digitalLocked, hdAvailable, receiverStatus, stepManualGain } from './model.js';
 import { drawSpectrum, drawWaterfall, drawConstellation, matchesTunedSpectrum } from './charts.js';
 import './style.css';
 import { seekStations } from './seek.js';
@@ -17,6 +17,7 @@ createApp({
     const weatherIndex = ref(0), weatherPlaying = ref(true), weatherTimer = ref(null), editPreset = ref(null);
     const deviceIndex = ref(''), remoteHost = ref(''), remotePort = ref(55132), remoteExtra = ref('');
     let closed = false, stateTimer, scopeTimer, detailsTimer, previousGeneration = -1, dragTab;
+    let commandRevision = 0;
     const seeking = ref(false), seekMessage = ref('');
     let seekCancelled = false, constellationExpiry, constellationEpoch = 0;
     function clearConstellation() {
@@ -60,33 +61,58 @@ createApp({
       if (weatherPlaying.value) weatherIndex.value = Math.min(weatherIndex.value, Math.max(0, s.weather.length - 1));
     }
     async function refresh() {
-      try { accept(await get('/api/state')); connected.value = true; }
-      catch (e) { connected.value = false; error.value = e.message; }
+      const revision = commandRevision;
+      try {
+        if (pending.value) return;
+        const next = await get('/api/state');
+        // A poll that started before a command can carry an older gain value.
+        if (revision !== commandRevision) return;
+        accept(next);
+        connected.value = true;
+      } catch (e) {
+        if (revision !== commandRevision) return;
+        connected.value = false;
+        error.value = e.message;
+      }
       finally { if (!closed) stateTimer = setTimeout(refresh, document.hidden ? 4000 : 1000); }
     }
     async function command(type, value) {
       if (pending.value || !connected.value || seeking.value) return;
       if (['TuneMhz','TuneWeather','TuneGmrs','TuneAm','RecallPreset'].includes(type) && tuningDisabled.value) return;
+      commandRevision++;
       pending.value = true; error.value = '';
-      try { const body = value === undefined ? { type } : { type, value }; accept(await get('/api/command', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) })); }
+      try {
+        const body = value === undefined ? { type } : { type, value };
+        accept(await get('/api/command', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) }));
+        return true;
+      }
       catch (e) { error.value = e.message; }
       finally { pending.value = false; }
     }
-    function manualGain(s) {
-      if (!s?.config) return '';
+    const manualGain = computed(() => {
+      const s = state.value;
+      if (!s?.config) return null;
       return (s.active_gain_mode === 'manual' && s.streaming
         ? s.active_manual_gain ?? s.config.manual_gain_tenths
         : s.config.manual_gain_tenths) / 10;
+    });
+    const gainDraft = ref(null);
+    const gainDisabled = computed(() => pending.value || !connected.value || seeking.value || state.value?.retuning);
+    const gainDraftDb = computed(() => gainDraft.value === null || gainDraft.value === '' ? NaN : Number(gainDraft.value));
+    function adjustManualGain(direction) {
+      if (gainDisabled.value) return;
+      const current = Number.isFinite(gainDraftDb.value) ? gainDraftDb.value : manualGain.value ?? 0;
+      gainDraft.value = String(stepManualGain(current, direction, state.value));
+    }
+    async function applyManualGain() {
+      if (gainDisabled.value || !Number.isFinite(gainDraftDb.value)) return;
+      const draft = gainDraft.value;
+      if (await command('SetManualGainTenths', Math.round(gainDraftDb.value * 10)) && gainDraft.value === draft)
+        gainDraft.value = null;
     }
     const reportedGain = computed(() => state.value?.streaming
       ? state.value.gains?.find(g => g.name === state.value.primary_gain_element)?.value
       : null);
-    async function changeManualGain(input) {
-      if (Number.isFinite(input.valueAsNumber)) {
-        await command('SetManualGainTenths', Math.round(input.valueAsNumber * 10));
-      }
-      input.value = manualGain(state.value);
-    }
     async function tune() {
       if (tuningDisabled.value || isNarrowband.value) return;
       try { if (isAm.value) { await command('TuneAm', parseAmFrequency(frequency.value)); return; } const value = parseFrequency(frequency.value); frequency.value = formatFrequency(value); await command('TuneMhz', value); }
@@ -196,6 +222,9 @@ createApp({
     watch(theme, v => { document.documentElement.dataset.theme = v; localStorage.setItem('rose-theme', v); }, { immediate: true });
     watch(volume, v => { if (player.value) player.value.volume = Number(v); });
     watch(active, async () => { previousGeneration = -1; await nextTick(); details(); });
+    watch([active, () => state.value?.band, () => config.value.gain_mode, () => config.value.sdr?.device_args], () => {
+      gainDraft.value = null;
+    });
     watch([active, connected, () => state.value?.band, () => state.value?.frequency,
       () => state.value?.streaming, () => state.value?.retuning], () => {
       scopeEpoch++;
@@ -213,7 +242,8 @@ createApp({
       player, spectrum, spectrumLive, waterfall, constellation, constellationUpper, constellationFrame, current, station, config, logRows, logView, query, files,
       weatherIndex, weatherPlaying, weather, editPreset, deviceIndex, remoteHost, remotePort, remoteExtra,
       command, tune, step, toggleAudio, audioFailed, destructive, presetEdit, presetSave, selectDevice, applyRemote,
-      format, time, media, recordingUrl, db, manualGain, changeManualGain, reportedGain, digitalLocked, hdAvailable, receiverStatus, dropTab, dragStart: t => { dragTab = t; }, tabs,
+      format, time, media, recordingUrl, db, manualGain, gainDraft, gainDraftDb, gainDisabled, adjustManualGain, applyManualGain, reportedGain,
+      digitalLocked, hdAvailable, receiverStatus, dropTab, dragStart: t => { dragTab = t; }, tabs,
       resetLayout: () => { order.value = [...tabs]; localStorage.removeItem('rose-layout'); } };
   },
   template: `
@@ -328,12 +358,19 @@ createApp({
             </select>
           </label>
           <template v-if="config.gain_mode==='manual'&&!state.am_direct_sampling">
-            <label>{{state.primary_gain_element || 'Tuner'}} gain (dB)
-              <input type="number" :min="state.primary_gain_min ?? undefined" :max="state.primary_gain_max ?? undefined"
-                :step="state.primary_gain_step || .1" :value="manualGain(state)" @change="changeManualGain($event.target)">
-              <small v-if="state.primary_gain_min!=null">Range {{state.primary_gain_min}} to {{state.primary_gain_max}} dB</small>
-              <small v-else-if="!state.streaming">Start the receiver to read its gain range.</small>
-            </label>
+            <label for="manual-tuner-gain" class="gain-label">{{state.primary_gain_element || 'Tuner'}} gain (dB)</label>
+            <div class="gain-editor">
+              <button type="button" aria-label="Decrease tuner gain" :disabled="gainDisabled" @click="adjustManualGain(-1)">−</button>
+              <input id="manual-tuner-gain" type="number" inputmode="decimal" step="any"
+                :min="state.primary_gain_min ?? undefined" :max="state.primary_gain_max ?? undefined"
+                :disabled="gainDisabled" :value="gainDraft ?? manualGain" @input="gainDraft = $event.target.value"
+                @keydown.up.prevent="adjustManualGain(1)" @keydown.down.prevent="adjustManualGain(-1)"
+                @keydown.enter.prevent="applyManualGain()" @keydown.esc.prevent="gainDraft = null">
+              <button type="button" aria-label="Increase tuner gain" :disabled="gainDisabled" @click="adjustManualGain(1)">+</button>
+              <button type="button" :disabled="gainDisabled || !Number.isFinite(gainDraftDb)" @click="applyManualGain()">Apply</button>
+            </div>
+            <small v-if="state.primary_gain_min!=null">Range {{state.primary_gain_min}} to {{state.primary_gain_max}} dB</small>
+            <small v-else-if="!state.streaming">Start the receiver to read its gain range.</small>
             <label v-for="g in state.gains.filter(g=>g.name!==state.primary_gain_element)" :key="g.name">{{g.name}} (dB)
               <input type="number" :min="g.min" :max="g.max" :step="g.step||.1"
                 :value="state.streaming&&g.value!=null?g.value:(config.sdr.gains[g.name]??g.value)"
@@ -344,7 +381,7 @@ createApp({
             <input type="number" min="-30" max="-10" :value="config.agc_amp_target_dbfs_override" @change="command('SetAgcAmpTargetDbfs',$event.target.value===''?null:Number($event.target.value))">
           </label>
           <button v-if="config.gain_mode==='auto'" @click="destructive('ClearGainCache')">Clear learned gain cache</button>
-          <p class="muted">Changing gain mode or the automatic target restarts reception briefly and stops any recording. Manual gain changes apply immediately. Active mode: {{state.active_gain_mode||'idle'}}.</p>
+          <p class="muted">Changing gain mode or the automatic target restarts reception briefly and stops any recording. Active mode: {{state.active_gain_mode||'idle'}}.</p>
         </section>
         <section class="panel"><div class="panel-title"><span>AUDIO & ANALOG FALLBACK</span></div><label v-if="!isNarrowband">Reception mode<select :value="config.analog_fallback_mode" @change="command('SetAnalogFallbackMode',$event.target.value)"><option value="digital_only">Digital only</option><option value="automatic">Automatic HD / analog</option><option value="analog_only">Analog only</option></select></label><label v-if="!isNarrowband&&!isAm" class="check"><input type="checkbox" :checked="config.analog_fallback_stereo" @change="command('SetAnalogFallbackStereo',$event.target.checked)">Analog stereo</label><label v-if="!isNarrowband&&!isAm" class="check"><input type="checkbox" :checked="config.analog_fallback_rds_enabled" @change="command('SetAnalogFallbackRdsEnabled',$event.target.checked)">Decode RDS</label><label>Receiver volume (all listeners)<input type="range" min="0" max="1" step=".01" :value="config.volume" @change="command('SetVolume',Number($event.target.value))"></label><label class="check"><input type="checkbox" :checked="config.muted" @change="command('SetMute',$event.target.checked)">Mute receiver for all listeners</label><p class="muted">The Listen page's volume control affects only this browser. Analog settings may require a retune.</p></section>
         <section class="panel"><div class="panel-title"><span>DISPLAY & HISTORY</span></div><label class="check"><input type="checkbox" :checked="config.show_hd5_hd8" @change="command('SetShowHd5Hd8',$event.target.checked)">Show HD5–HD8</label><label>Preset slots<input type="number" min="1" max="48" :value="config.preset_slot_count" @change="command('SetPresetSlotCount',Number($event.target.value))"></label><label>Artwork tile limit<select :value="config.collage_max_tiles" @change="command('SetCollageTileCap',Number($event.target.value))"><option v-for="n in [8,16,32,64,128,256,512]" :value="n">{{n}}</option></select></label><label>Song log retention<select :value="config.play_log_retention_hours" @change="command('SetPlayLogRetention',Number($event.target.value))"><option v-for="n in [1,6,12,24,48,72,168]" :value="n">{{n}} hours</option></select></label><label class="check"><input type="checkbox" :checked="config.spectrum_smoothing_enabled" @change="command('SetSpectrumSmoothingEnabled',$event.target.checked)">Smooth spectrum</label><label>Smoothing alpha<input type="number" min=".1" max="1" step=".1" :value="config.spectrum_smoothing_alpha" @change="command('SetSpectrumSmoothingAlpha',Number($event.target.value))"></label><button @click="resetLayout">Reset workspace order</button></section>

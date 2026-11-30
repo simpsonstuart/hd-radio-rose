@@ -9,7 +9,21 @@ test('SAME banner and county selector template compiles', () => {
   compile(SameAlerts.template, { onError: e => errors.push(e.message) });
   assert.deepEqual(errors, []);
 });
-import { tabs, layoutRead, groupPlays, media, recordingUrl, formatFrequency, fmChannel, digitalLocked, hdAvailable, receiverStatus } from '../model.js';
+import { tabs, layoutRead, groupPlays, media, recordingUrl, formatFrequency, fmChannel, digitalLocked, hdAvailable, receiverStatus, stepManualGain } from '../model.js';
+
+test('manual gain arrows move between tuner steps and respect endpoints', () => {
+  const rtl = { primary_gain_steps_tenths: [0, 166, 197, 207, 496] };
+  assert.equal(stepManualGain(19.7, 1, rtl), 20.7);
+  assert.equal(stepManualGain(19.7, -1, rtl), 16.6);
+  assert.equal(stepManualGain(19.8, -1, rtl), 19.7);
+  assert.equal(stepManualGain(49.6, 1, rtl), 49.6);
+  assert.equal(stepManualGain(0, -1, rtl), 0);
+
+  const stepped = { primary_gain_min: 0, primary_gain_max: 5, primary_gain_step: 2 };
+  assert.equal(stepManualGain(4, 1, stepped), 5);
+  assert.equal(stepManualGain(5, -1, stepped), 4);
+  assert.equal(stepManualGain(19.7, 1, {}), 20.7);
+});
 
 test('FM input accepts channel grid and formats receiver float noise', () => {
   assert.equal(formatFrequency(Math.fround(99.1)), '99.1');

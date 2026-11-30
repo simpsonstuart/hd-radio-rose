@@ -83,8 +83,11 @@ A failed trial restores the previous gain. Further trials are spaced by at
 least 30 seconds. The Signal Quality panel shows the decision and driver-reported
 tuner gain when available.
 
-Manual gain uses the receiver's reported range. On radios with several gain
-stages, the settings show each stage individually. A native `rtl_tcp` connection
+Manual gain uses the receiver's reported range. Enter a tuner gain or use the
+step buttons, then select **Apply** or press **Enter**. When the tuner reports
+individual gain steps, the buttons and arrow keys move between those steps.
+On radios with several gain stages, the settings show each stage individually.
+A native `rtl_tcp` connection
 can identify common tuners from the server's handshake, but the protocol does
 not report current gain.
 

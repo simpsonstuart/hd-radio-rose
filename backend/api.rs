@@ -207,6 +207,11 @@ impl Nrsc5App {
             .or_else(|| self.nrsc5.as_ref().and_then(|n| n.sdr_driver()))
             .unwrap_or(self.config.sdr.driver.as_str());
         let primary = crate::sdr::primary_gain(driver, &gain_elements);
+        let primary_gain_steps: &[i32] = if let Some(w) = &self.wx_session {
+            w.sdr.manual_gain_steps_tenths()
+        } else {
+            self.nrsc5.as_ref().map_or(&[], |n| n.manual_gain_steps_tenths())
+        };
         let active_gain_mode = self.nrsc5.as_ref().and_then(|n| n.active_gain_mode());
         let active_manual_gain = self.nrsc5.as_ref().and_then(|n| n.active_manual_gain_tenths());
         let hardware_agc = active_gain_mode == Some(crate::config::GainMode::HardwareAgc);
@@ -243,6 +248,7 @@ impl Nrsc5App {
             "active_gain_mode": active_gain_mode, "active_manual_gain": active_manual_gain
         });
         // Serialize the remaining fields separately to keep the macro expansion shallow.
+        state["primary_gain_steps_tenths"] = json!(primary_gain_steps);
         state["agc"] = json!(s.agc_snapshot.as_ref().map(|a| json!({
             "status": format!("{:?}", a.status), "phase": format!("{:?}", a.phase),
             "gain": a.current_tenths as f32 / 10.0, "best_mer": a.best_mer,

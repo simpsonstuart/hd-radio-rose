@@ -5,6 +5,18 @@ export const tabs = ['Listen', 'Spectrum', 'Station', 'Artwork', 'Traffic & weat
 export const media = (path) => path ? receiverUrl(`/api/media?path=${encodeURIComponent(path)}`) : '';
 export const recordingUrl = (name) => receiverUrl(`/api/recording?name=${encodeURIComponent(name)}`);
 export const db = (value) => Number.isFinite(value) ? value.toFixed(1) : '—';
+export function stepManualGain(value, direction, { primary_gain_steps_tenths: steps, primary_gain_step: step, primary_gain_min: min, primary_gain_max: max }) {
+    if (steps?.length) {
+        const next = direction > 0 ? steps.find(g => g / 10 > value) : steps.findLast(g => g / 10 < value);
+        return (next ?? steps[direction > 0 ? steps.length - 1 : 0]) / 10;
+    }
+
+    const base = step > 0 ? min ?? 0 : value;
+    const size = step > 0 ? step : 1;
+    const index = Number(((value - base) / size).toFixed(8));
+    const next = base + size * (direction > 0 ? Math.floor(index) + 1 : Math.ceil(index) - 1);
+    return Number(Math.max(min ?? -100, Math.min(max ?? 100, next)).toFixed(8));
+}
 export const weatherChannels = [162.400,162.425,162.450,162.475,162.500,162.525,162.550];
 export const formatFrequency = (value, band='fm') => band==='am' ? Math.round(Number(value)*1000).toString() : Number(value).toFixed(band==='dmr'?6:band==='gmrs'?4:band==='noaa'?3:1);
 export function parseFrequency(value) {
