@@ -61,34 +61,53 @@ def patch_iq(root, adapter):
     text = path.read_text(encoding="utf-8")
     text = replace_once(text, "use std::sync::{Arc, Mutex};",
                         "use std::sync::{Arc, Mutex};\nuse std::sync::atomic::{AtomicUsize, Ordering};")
+    text = replace_once(text, "/// Single-source, fan-out byte bus", """#[derive(Clone, Copy)]
+enum Subscriber {
+    Observer,
+    Hd,
+    Analog,
+}
+
+/// Single-source, fan-out byte bus""")
     text = replace_once(text, "subs: Mutex<Vec<Sender<Arc<[u8]>>>>,",
-                        "subs: Mutex<Vec<(Sender<Arc<[u8]>>, bool)>>,\n    decoder_drops: AtomicUsize,")
-    text = replace_once(text, "        let (tx, rx) = bounded(capacity);", """        self.subscribe_inner(capacity, false)
+                        "subs: Mutex<Vec<(Sender<Arc<[u8]>>, Subscriber)>>,\n    decoder_drops: AtomicUsize,\n    analog_drops: AtomicUsize,")
+    text = replace_once(text, "        let (tx, rx) = bounded(capacity);", """        self.subscribe_inner(capacity, Subscriber::Observer)
     }
 
     pub fn subscribe_decoder(&self, capacity: usize) -> Receiver<Arc<[u8]>> {
-        self.subscribe_inner(capacity, true)
+        self.subscribe_inner(capacity, Subscriber::Hd)
     }
 
     pub fn decoder_drops(&self) -> usize {
         self.decoder_drops.load(Ordering::Relaxed)
     }
 
-    fn subscribe_inner(&self, capacity: usize, decoder: bool) -> Receiver<Arc<[u8]>> {
+    pub fn subscribe_analog(&self, capacity: usize) -> Receiver<Arc<[u8]>> {
+        self.subscribe_inner(capacity, Subscriber::Analog)
+    }
+
+    pub fn analog_drops(&self) -> usize {
+        self.analog_drops.load(Ordering::Relaxed)
+    }
+
+    fn subscribe_inner(&self, capacity: usize, subscriber: Subscriber) -> Receiver<Arc<[u8]>> {
         let (tx, rx) = bounded(capacity);""")
-    text = replace_once(text, ".push(tx);", ".push((tx, decoder));")
-    text = replace_once(text, "subs.retain(|tx| match", "subs.retain(|(tx, decoder)| match")
+    text = replace_once(text, ".push(tx);", ".push((tx, subscriber));")
+    text = replace_once(text, "subs.retain(|tx| match", "subs.retain(|(tx, subscriber)| match")
     text = replace_once(text, "            Err(TrySendError::Full(_)) => true,", """            Err(TrySendError::Full(_)) => {
-                if *decoder {
-                    self.decoder_drops.fetch_add(1, Ordering::Relaxed);
+                match subscriber {
+                    Subscriber::Hd => { self.decoder_drops.fetch_add(1, Ordering::Relaxed); }
+                    Subscriber::Analog => { self.analog_drops.fetch_add(1, Ordering::Relaxed); }
+                    Subscriber::Observer => {}
                 }
                 true
             },""")
     text = replace_once(text, "        let slow = bus.subscribe(1); // never drained",
                         """        let slow = bus.subscribe_decoder(1); // never drained
+        let _slow_analog = bus.subscribe_analog(2);
         let _unused_observer = bus.subscribe(1);""")
     text = replace_once(text, "        let mut fast_got = 0;",
-                        "        assert_eq!(bus.decoder_drops(), 99);\n        let mut fast_got = 0;")
+                        "        assert_eq!(bus.decoder_drops(), 99);\n        assert_eq!(bus.analog_drops(), 98);\n        let mut fast_got = 0;")
     path.write_text(text, encoding="utf-8")
 
 
@@ -207,6 +226,18 @@ def patch(root, adapter=None):
     audio = audio_path.read_text(encoding="utf-8")
     audio = replace_once(audio, "use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};", "")
     audio = replace_once(audio, "_stream: Option<cpal::Stream>", "_stream: Option<()>")
+    audio = replace_once(audio, """        // Bound latency: trim oldest if we'd overflow.
+        let total = q.len() + frames.len();
+        if total > MAX_QUEUE_LEN {
+            let q_len = q.len();
+            let drop_n = (total - MAX_QUEUE_LEN).min(q_len);""", """        // Bound latency: trim oldest if we'd overflow.
+        let queue_limit = playback_queue_limit();
+        let total = q.len() + frames.len();
+        let frames = &frames[frames.len().saturating_sub(queue_limit)..];
+        if total > queue_limit {
+            PCM_QUEUE_TRIMS.fetch_add(1, Ordering::Relaxed);
+            let q_len = q.len();
+            let drop_n = (total - queue_limit).min(q_len);""")
     begin = audio.index("fn open_stream(")
     end = audio.index("// ---------------------------------------------------------------------------", begin)
     audio = audio[:begin] + (adapter / "pcm.rs").read_text() + "\n\n" + audio[end:]
@@ -270,6 +301,26 @@ fn csv_field(s: &str) -> String {
         }
 ''' + anchor)
     soapy += "\n" + (adapter / "soapy_rates.rs").read_text(encoding="utf-8")
+    soapy += "\n" + (adapter / "soapy_stream.rs").read_text(encoding="utf-8")
+    soapy = replace_once(soapy, "        let device = Device::new(args).map_err(", """        let (device_args, stream_protocol) = split_remote_protocol(args);
+        let device = Device::new(device_args).map_err(""")
+    soapy = replace_once(soapy, "    stop_flag: AtomicBool,", "    stream_protocol: Option<&'static str>,\n    stop_flag: AtomicBool,")
+    soapy = replace_once(soapy, "            stop_flag: AtomicBool::new(false),",
+                        "            stream_protocol,\n            stop_flag: AtomicBool::new(false),")
+    soapy = replace_once(soapy, "        let resample_plan = self.resample_rates", """        let stream_args = match self.stream_protocol {
+            Some("tcp") => "remote:prot=tcp",
+            Some("udp") => "remote:prot=udp",
+            _ => "",
+        };
+        if let Some(protocol) = self.stream_protocol {
+            eprintln!("[sdr] SoapyRemote I/Q protocol: {protocol}");
+        }
+        let resample_plan = self.resample_rates""")
+    for sample_type, count in [('i8', 1), ('i16', 2)]:
+        anchor = f".rx_stream::<Complex<{sample_type}>>(&[CH])"
+        if soapy.count(anchor) != count:
+            raise RuntimeError(f"Upstream Soapy {sample_type} stream setup changed")
+        soapy = soapy.replace(anchor, f".rx_stream_args::<Complex<{sample_type}>, _>(&[CH], stream_args)")
     # HackRF has no hardware AGC switch; manual gain itself is supported.
     begin = soapy.index("            self.device\n                .set_gain_mode(RX, CH, false)")
     end = soapy.index("\n\n", begin)
@@ -508,6 +559,7 @@ fn csv_field(s: &str) -> String {
             "rms_dbfs": level.map(|v| v.rms_dbfs),
             "rail_percent": level.map(|v| v.rail_percent),
             "decoder_dropped_blocks": bus.decoder_drops(),
+            "analog_dropped_blocks": bus.analog_drops(),
             "sdr_overruns": sdr.input_overflows(),
         }))
     }
@@ -610,6 +662,7 @@ fn map_sdrplay_gain_to_ifgr(""")
                 });
 """ + ffi[end:]
     ffi = replace_once(ffi, "session.set_mode(Mode::Fm)?;", "session.set_mode(if self.am_mode { Mode::Am } else { Mode::Fm })?;")
+    ffi = replace_once(ffi, "Some(bus.subscribe(64))", "Some(bus.subscribe_analog(64))")
     ffi = ffi.replace('center_freq_hz: (frequency_mhz * 1_000_000.0) as u32,', 'center_freq_hz: (frequency_mhz as f64 * 1_000_000.0).round() as u32 + self.converter_hz,')
     ffi = replace_once(ffi, "                    let analog_stereo = analog_fallback_stereo;", "                    let am_mode = self.am_mode;\n                    let analog_stereo = analog_fallback_stereo;")
     ffi = replace_once(ffi, "let mut demod = crate::dsp::FmDemod::new();", "let mut demod = crate::dsp::fm_analog::BroadcastDemod::new(am_mode);")

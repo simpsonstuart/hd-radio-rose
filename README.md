@@ -603,6 +603,25 @@ radio driver and serial. Use the same hostname spelling for a given endpoint.
 Remote servers and their network access must already be configured. This does not
 install servers, configure VPNs, or implement TV reception.
 
+For intermittent SoapyRemote audio, compare UDP and TCP on the same station in
+Analog only mode. In **Sources**, stop the receiver session, edit its **I/Q stream
+protocol**, then restart the session and reception. For the default receiver
+using legacy settings, add `remote:prot=tcp` or `remote:prot=udp` to **Extra Soapy
+arguments** in **Settings**, keeping any existing driver and serial arguments.
+SoapyRemote uses a separate negotiated data connection for the I/Q stream.
+[SoapyRemote stream setup](https://github.com/pothosware/SoapyRemote/blob/soapy-remote-0.5.2/client/Streaming.cpp#L120-L289)
+
+SoapyRemote playback targets a 160 ms PCM reserve at startup and after underruns,
+with a 400 ms queue cap. In **Signal Quality**, increasing PCM underruns means
+audio arrived too late for the encoder's playback clock. PCM queue trims indicate
+the queue reached its cap. Dropped analog or HD I/Q blocks indicate the
+corresponding demodulator or decoder fell behind. In SoapyRemote 0.5.2, an `S`
+in the receiver logs indicates a stream sequence gap or reordering that may leave
+the SDR overrun count unchanged. The `StreamEndpoint resize socket buffer` warning
+shows the requested and actual kernel socket buffer when the OS grants less.
+[SoapyRemote sequence handling](https://github.com/pothosware/SoapyRemote/blob/soapy-remote-0.5.2/common/SoapyStreamEndpoint.cpp#L205-L214)
+[SoapyRemote socket buffers](https://github.com/pothosware/SoapyRemote/blob/soapy-remote-0.5.2/common/SoapyStreamEndpoint.cpp#L66-L85)
+
 The registry is versioned at `/data/sources.json`. Source records contain `kind`,
 connection identity and descriptive metadata; receiver records separately contain
 `source_id`, runtime slot and enabled state. The implemented providers are `sdr` and `hdhomerun`; each source owns one receiver session. Capabilities describe supported decoder

@@ -49,6 +49,18 @@ class RegistryTests(unittest.TestCase):
         remote['connection'] = {'transport':'soapy_remote','host':'radio.lan','port':55132,'driver':'hackrf','serial':'abc123'}
         stored = self.registry.put_source(remote)
         self.assertEqual(binding(stored)['remote_extra_args'],'remote:driver=hackrf,remote:serial=abc123')
+        remote['connection']['stream_protocol'] = 'tcp'
+        self.assertEqual(binding(self.registry.put_source(remote))['remote_extra_args'],
+                         'remote:driver=hackrf,remote:serial=abc123,remote:prot=tcp')
+        reloaded = Registry(Path(self.temp.name)).snapshot()
+        self.assertEqual(next(s for s in reloaded['sources'] if s['id'] == 'alias')['connection']['stream_protocol'], 'tcp')
+        remote['id'] = 'duplicate'
+        remote['connection']['stream_protocol'] = 'udp'
+        with self.assertRaisesRegex(ValueError, 'already belongs'):
+            self.registry.put_source(remote)
+        remote['connection']['stream_protocol'] = 'invalid'
+        with self.assertRaisesRegex(ValueError, 'stream protocol'):
+            self.registry.put_source(remote)
 
     def test_invalid_ids_and_arguments_never_reach_files_or_processes(self):
         for sid in ['../escape','/tmp','A','x/y','x?y','']:

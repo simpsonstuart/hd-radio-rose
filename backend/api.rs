@@ -2,7 +2,8 @@
 // Appended inside app.rs: serialized mutations use upstream command handlers.
 impl Nrsc5App {
     pub fn sync_listening_mode(&self) {
-        crate::audio::set_listening_station(self.listening_station_key(), self.wx_band && self.wx_speech);
+        let network_buffered = self.config.sdr.transport == crate::config::SdrTransport::SoapyRemote;
+        crate::audio::set_listening_station(self.listening_station_key(), self.wx_band && self.wx_speech, network_buffered);
     }
     pub fn listening_station_key(&self) -> u32 {
         // Station frequencies occupy disjoint bands. Reserve four low bits for
@@ -248,6 +249,8 @@ impl Nrsc5App {
             "active_gain_mode": active_gain_mode, "active_manual_gain": active_manual_gain
         });
         // Serialize the remaining fields separately to keep the macro expansion shallow.
+        let (underruns, queue_trims) = crate::audio::playback_counters();
+        state["playback"] = json!({"pcm_underruns": underruns, "pcm_queue_trims": queue_trims});
         state["primary_gain_steps_tenths"] = json!(primary_gain_steps);
         state["agc"] = json!(s.agc_snapshot.as_ref().map(|a| json!({
             "status": format!("{:?}", a.status), "phase": format!("{:?}", a.phase),

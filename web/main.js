@@ -311,7 +311,12 @@ createApp({
               <div class="metric"><span>I/Q input level</span><b>{{state.input.rms_dbfs==null?'—':db(state.input.rms_dbfs)+' dBFS RMS'}}</b></div>
               <div class="metric"><span>I/Q samples at full scale</span><b>{{state.input.rail_percent==null?'—':state.input.rail_percent.toFixed(2)+'%'}}</b></div>
               <div class="metric"><span>SDR overruns</span><b>{{state.input.sdr_overruns ?? '—'}}</b></div>
-              <div class="metric"><span>Dropped decoder blocks</span><b>{{state.input.decoder_dropped_blocks}}</b></div>
+              <div class="metric"><span>Dropped HD I/Q blocks</span><b>{{state.input.decoder_dropped_blocks}}</b></div>
+              <div class="metric"><span>Dropped analog I/Q blocks</span><b>{{state.input.analog_dropped_blocks ?? '—'}}</b></div>
+            </template>
+            <template v-if="state.playback">
+              <div class="metric"><span>PCM underruns</span><b>{{state.playback.pcm_underruns}}</b></div>
+              <div class="metric"><span>PCM queue trims</span><b>{{state.playback.pcm_queue_trims}}</b></div>
             </template>
             <p v-if="state.streaming&&state.agc?.reason" class="muted">{{state.agc.reason}}</p>
           </section>

@@ -67,6 +67,12 @@ def connection(value, legacy=False, kind='sdr'):
         if isinstance(port, bool) or not isinstance(port, int) or not 1 <= port <= 65535:
             raise ValueError('Invalid remote port')
         result.update(host=host, port=port)
+        if transport == 'soapy_remote':
+            protocol = value.get('stream_protocol', '')
+            if protocol not in ('', 'udp', 'tcp'):
+                raise ValueError('SoapyRemote stream protocol must be UDP or TCP')
+            if protocol:
+                result['stream_protocol'] = protocol
     return result
 
 
@@ -84,6 +90,8 @@ def binding(source):
         result.update(remote_host=c['host'], remote_port=c['port'])
         if c['transport'] == 'soapy_remote':
             result['remote_extra_args'] = f"remote:driver={c['driver']},remote:serial={c['serial']}"
+            if 'stream_protocol' in c:
+                result['remote_extra_args'] += f",remote:prot={c['stream_protocol']}"
     return result
 
 
@@ -120,7 +128,8 @@ class Registry:
             c = connection(s['connection'], legacy=sid == 'default', kind=s['kind'])
             if c != s['connection']:
                 raise ValueError('Noncanonical connection')
-            identity = ('hdhomerun', c['device_id'], c['tuner']) if s['kind'] == 'hdhomerun' else json.dumps(c, sort_keys=True)
+            identity = ('hdhomerun', c['device_id'], c['tuner']) if s['kind'] == 'hdhomerun' else json.dumps(
+                {key: val for key, val in c.items() if key != 'stream_protocol'}, sort_keys=True)
             if identity in identities:
                 raise ValueError('This device or endpoint already belongs to another source')
             identities.add(identity)
