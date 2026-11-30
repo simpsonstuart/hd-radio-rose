@@ -24,7 +24,13 @@ def patch_fm_audio(analog, adapter):
     analog = analog[:begin] + analog[end:]
     analog = replace_once(analog, "    output_resampler: OutputRateResampler,", "    output_resampler: AudioResampler,\n    noise_blend: StereoNoiseBlend,\n    dc_l: AudioDcBlocker,\n    dc_r: AudioDcBlocker,")
     analog = replace_once(analog, "            output_resampler: OutputRateResampler::new(stage2_rate as u32, sample_rate_hz),", "            output_resampler: AudioResampler::new(stage2_rate as f64, sample_rate_hz),\n            noise_blend: StereoNoiseBlend::new(stage1_rate, stage2_rate),\n            dc_l: AudioDcBlocker::new(stage2_rate, 20.0),\n            dc_r: AudioDcBlocker::new(stage2_rate, 20.0),")
-    analog = replace_once(analog, "        let mpx = delta / self.peak_dev_rad;", "        let mpx = delta / self.peak_dev_rad;\n        self.noise_blend.observe(mpx);")
+    analog = replace_once(analog, "    stereo_enabled: bool,", "    stereo_enabled: bool,\n    audio_enabled: bool,")
+    analog = replace_once(analog, "            stereo_enabled: true,", "            stereo_enabled: true,\n            audio_enabled: true,")
+    analog = replace_once(analog, "        let sum_out = self.sum_fir.push(mpx, 0.0);", """        if !self.audio_enabled {
+            return None;
+        }
+        self.noise_blend.observe(mpx);
+        let sum_out = self.sum_fir.push(mpx, 0.0);""")
     analog = replace_once(analog, "            side_raw * stereo_gain", "            side_raw * self.noise_blend.push(stereo_gain)")
     begin = analog.index("        // The fallback path should stay silent")
     end = analog.index("        // Matrix:", begin)
@@ -111,6 +117,130 @@ enum Subscriber {
     path.write_text(text, encoding="utf-8")
 
 
+def patch_artwork(app, adapter):
+    app = replace_once(app, "    lot_files: HashMap<String, String>,",
+                       "    lot_files: HashMap<String, String>,\n    cover_lots: [Option<String>; 8],")
+    app = replace_once(app, "            lot_files: HashMap::new(),",
+                       "            lot_files: HashMap::new(),\n            cover_lots: Default::default(),")
+    clear = "                self.lot_files.clear();"
+    if app.count(clear) != 2:
+        raise RuntimeError("Upstream LOT reset changed")
+    app = app.replace(clear, clear + "\n                self.cover_lots.fill(None);")
+    app = replace_once(app, "                let nrsc5 = self.nrsc5.as_mut().unwrap();", """                self.lot_files.clear();
+                self.cover_lots.fill(None);
+                let nrsc5 = self.nrsc5.as_mut().unwrap();""")
+
+    begin = app.index("                let filename = if name.is_empty()")
+    end = app.index("                // Persist the payload", begin)
+    app = app[:begin] + '''                let extension = broadcast_image_extension(&data);
+                let name = if name.is_empty() && extension.is_some() { "image".into() } else { name };
+                let mut filename = if name.is_empty() {
+                    String::new()
+                } else {
+                    format!("{lot}_{}", name.replace(['/', '\\\\', ':'], "_"))
+                };
+                let image_class = classify_lot_image(&filename, mime, lot_component_mime);
+                let is_map = ["_TMT_", "_DWRI_", "_DWRO_"].into_iter().any(|prefix| filename.contains(prefix));
+                let cover_candidate = !is_map && extension.is_some()
+                    && !matches!(image_class, LotImageClass::StationLogo { definitive: true, .. });
+                if let Some(ext) = extension.filter(|_| !is_map) {
+                    filename = std::path::Path::new(&filename).with_extension(ext)
+                        .to_string_lossy().into_owned();
+                }
+''' + app[end:]
+    app = replace_once(app, "                if !data.is_empty() && !filename.is_empty() {\n                    let path = self.aas_dir.join(&filename);\n                    if let Err(e) = std::fs::write(&path, &data) {", """                let mut written = false;
+                if !data.is_empty() && !filename.is_empty() {
+                    let path = self.aas_dir.join(&filename);
+                    if let Err(e) = std::fs::write(&path, &data) {""")
+    app = replace_once(app, "                            path.display(),\n                            e\n                        );\n                    }\n                }\n                // Station-logo LOT path", """                            path.display(),
+                            e
+                        );
+                    } else {
+                        written = true;
+                    }
+                }
+                // Station-logo LOT path""")
+    app = replace_once(app, "                            let _ = std::fs::remove_file(self.aas_dir.join(&filename));", """                            if !cover_candidate {
+                                let _ = std::fs::remove_file(self.aas_dir.join(&filename));
+                            }""")
+    app = replace_once(app, "                self.lot_files.insert(lot, filename);", """                if written && cover_candidate {
+                    self.receive_cover_lot(lot, filename);
+                }""")
+    begin = app.index("                // The album-art vs. station-logo distinction")
+    end = app.index("            NrscEvent::HereImage {", begin)
+    app = app[:begin] + '''                use crate::ffi::nrsc5_sys::{NRSC5_MIME_JPEG, NRSC5_MIME_PNG,
+                    NRSC5_MIME_PRIMARY_IMAGE, NRSC5_MIME_STATION_LOGO};
+                let index = program as usize;
+                if index >= self.app_state.programs.len() { return; }
+                match mime {
+                    NRSC5_MIME_PRIMARY_IMAGE | NRSC5_MIME_JPEG | NRSC5_MIME_PNG => {
+                        self.set_cover_lot(index, lot);
+                    }
+                    NRSC5_MIME_STATION_LOGO => {
+                        if let Some(filename) = self.lot_files.get(&lot) {
+                            let path = self.aas_dir.join(filename);
+                            if let Some(cached) = std::fs::read(path).ok().and_then(|bytes| {
+                                self.store_station_logo(program, &logo_ext(filename), &bytes, "XHDR mime")
+                            }) {
+                                self.app_state.station_logo_paths[index] = Some(cached);
+                                self.app_state.station_logo_sources[index] = Some("XHDR mime".to_string());
+                                self.app_state.now_playing_image_mode = NowPlayingImageMode::StationLogo;
+                                self.app_state.push_payload_log(format!("XHDR station logo HD{} (LOT {lot})", program + 1));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+''' + app[end:]
+
+    begin = app.index("    /// Also takes ownership of the cover-display lifecycle:")
+    end = app.index("        let slot_idx =", begin)
+    app = app[:begin] + '''    /// Keep the AAS copy available for later XHDR references on other programs.
+    fn record_album_art(&mut self, program: u32, full_path: &std::path::Path, bytes: &[u8]) {
+        let path_str = full_path.to_string_lossy();
+''' + app[end:]
+    begin = app.index("        let Ok(bytes) = std::fs::read(full_path)")
+    end = app.index("        let mut hasher", begin)
+    app = app[:begin] + app[end:]
+    app = replace_once(app, "        // Permanently blocked — discard the AAS dump and bail immediately.\n        if self.art_blocklist.contains(&key) {\n            let _ = std::fs::remove_file(full_path);", "        if self.art_blocklist.contains(&key) {")
+    begin = app.index("        // the same in-progress song rather than a new play.")
+    end = app.index("        // Copy the image bytes", begin)
+    app = app[:begin] + '''        // the same in-progress song rather than a new play.
+        if let Some(existing) = self.art_history.get(&key) {
+            if existing.plays.back().is_some_and(|last| now.duration_since(*last) < ART_COUNT_COOLDOWN)
+                && std::path::Path::new(&existing.path).is_file()
+            {
+                self.app_state.programs[slot_idx].cover_art_path = Some(existing.path.clone());
+                return;
+            }
+        }
+
+''' + app[end:]
+    app = replace_once(app, ".store_image(key, &bytes, full_path)", ".store_image(key, bytes, full_path)")
+    app = replace_once(app, "let resolved_path = cached_path.clone().unwrap_or_else", "let resolved_path = cached_path.unwrap_or_else")
+    begin = app.index("        // With a durable cache copy in hand")
+    end = app.index("        // Grab the song metadata", begin)
+    app = app[:begin] + "\n" + app[end:]
+    app = replace_once(app, "        let prune_dir = |dir: &std::path::Path| {", """        for program in &self.app_state.programs {
+            if let Some(path) = &program.cover_art_path {
+                keep.insert(std::path::PathBuf::from(path));
+            }
+        }
+
+        let prune_dir = |dir: &std::path::Path| {""")
+    app = replace_once(app, "        let path = abs_path.to_string_lossy().into_owned();", """        let Some(abs_path) = restore_cover_path(cache, entry.hash, abs_path) else { continue };
+        let path = abs_path.to_string_lossy().into_owned();""")
+    app = replace_once(app, "                if let Some(entry) = self.art_history.remove(&hash) {\n                    let _ = std::fs::remove_file(&entry.path);", """                if let Some(entry) = self.art_history.remove(&hash) {
+                    for program in &mut self.app_state.programs {
+                        if program.cover_art_path.as_deref() == Some(entry.path.as_str()) {
+                            program.cover_art_path = None;
+                        }
+                    }
+                    let _ = std::fs::remove_file(&entry.path);""")
+    return app + "\n" + (adapter / "artwork.rs").read_text(encoding="utf-8")
+
+
 def patch(root, adapter=None):
     root = Path(root)
     adapter = Path(adapter or Path(__file__).resolve().parents[1] / "backend")
@@ -152,6 +282,7 @@ def patch(root, adapter=None):
     spectrum += "\n" + (adapter / "spectrum_tests.rs").read_text(encoding="utf-8")
     spectrum_path.write_text(spectrum, encoding="utf-8")
     app = (root / "src/app.rs").read_text(encoding="utf-8")
+    app = patch_artwork(app, adapter)
     app = replace_once(app, "pub struct Nrsc5App {", "pub struct Nrsc5App {\n    dmr_band: bool,\n    dmr_hz: u32,\n    dmr_slot: i32,\n    gmrs_band: bool,\n    gmrs_channel: usize,\n    wx_band: bool,\n    wx_speech: bool,\n    am_band: bool,\n    am_frequency: f64,\n    fm_frequency: f32,\n    am_converter: bool,\n    am_direct_sampling: i32,\n    wx_frequency: f64,\n    wx_session: Option<crate::weather::WeatherReceiver>,")
     app = replace_once(app, "        let mut app = Self {", "        let mut app = Self {\n            am_band: false, am_frequency: 1.0, fm_frequency: 101.1, am_converter: true, am_direct_sampling: 0, dmr_band: false, dmr_hz: 446_000_000, dmr_slot: 1, gmrs_band: false, gmrs_channel: 1, wx_band: false, wx_speech: true, wx_frequency: 162.400, wx_session: None,")
     app = replace_once(app, "pub fn new(cc: &eframe::CreationContext<'_>) -> Self {",
@@ -196,7 +327,7 @@ def patch(root, adapter=None):
     analog = patch_fm_audio(analog_path.read_text(encoding="utf-8"), adapter)
     analog = replace_once(analog, "    rds: RdsChannel,", "    capture: Option<MpxCapture>,\n    rds: RdsChannel,")
     analog = replace_once(analog, "            rds: RdsChannel::new(stage1_rate),", "            capture: MpxCapture::armed(),\n            rds: RdsChannel::new(stage1_rate),")
-    analog = replace_once(analog, "        self.noise_blend.observe(mpx);", "        MpxCapture::observe(&mut self.capture, mpx);\n        self.noise_blend.observe(mpx);")
+    analog = replace_once(analog, "        let mpx = delta / self.peak_dev_rad;", "        let mpx = delta / self.peak_dev_rad;\n        MpxCapture::observe(&mut self.capture, mpx);")
     analog += "\n" + (adapter / "rds_capture.rs").read_text(encoding="utf-8")
     analog_path.write_text(analog + "\n" + (adapter / "nfm.rs").read_text(encoding="utf-8") + "\n" + (adapter / "dmr.rs").read_text(encoding="utf-8") + "\n" + (adapter / "am.rs").read_text(encoding="utf-8") + "\n" + (adapter / "audio_quality_tests.rs").read_text(encoding="utf-8"), encoding="utf-8")
     (root / "src/app.rs").write_text(app, encoding="utf-8")
@@ -217,6 +348,11 @@ def patch(root, adapter=None):
                 unsafe { crate::constellation::capture(&evt.payload.rose_constellation); }
             }''')
     api = replace_once(api, "    pub fn open_pipe() -> Result<Self, Nrsc5ApiError> {", "    pub fn open_pipe() -> Result<Self, Nrsc5ApiError> {\n        crate::constellation::clear();")
+    api = replace_once(api, "            // xhdr is embedded; libnrsc5 sets `lot < 0` when absent.\n            if id3.xhdr.lot >= 0 {", """            // An explicit no-LOT primary-image tag clears the previous cover.
+            if id3.xhdr.lot >= 0
+                || (id3.xhdr.param == 1 && id3.xhdr.mime == sys::NRSC5_MIME_PRIMARY_IMAGE)
+            {""")
+    api = replace_once(api, "                    lot: id3.xhdr.lot.to_string(),", "                    lot: if id3.xhdr.lot >= 0 { id3.xhdr.lot.to_string() } else { String::new() },")
     api_path.write_text(api, encoding="utf-8")
     paths_path = root / "src/paths.rs"
     paths = paths_path.read_text(encoding="utf-8")
@@ -662,28 +798,71 @@ fn map_sdrplay_gain_to_ifgr(""")
                 });
 """ + ffi[end:]
     ffi = replace_once(ffi, "session.set_mode(Mode::Fm)?;", "session.set_mode(if self.am_mode { Mode::Am } else { Mode::Fm })?;")
-    ffi = replace_once(ffi, "Some(bus.subscribe(64))", "Some(bus.subscribe_analog(64))")
+    ffi = replace_once(ffi, "        let analog_rx = if analog_runtime_enabled {\n            Some(bus.subscribe(64))", """        let decode_rds = !self.am_mode && analog_fallback_rds_enabled;
+        let analog_rx = if analog_runtime_enabled || decode_rds {
+            Some(bus.subscribe_analog(64))""")
     ffi = ffi.replace('center_freq_hz: (frequency_mhz * 1_000_000.0) as u32,', 'center_freq_hz: (frequency_mhz as f64 * 1_000_000.0).round() as u32 + self.converter_hz,')
-    ffi = replace_once(ffi, "                    let analog_stereo = analog_fallback_stereo;", "                    let am_mode = self.am_mode;\n                    let analog_stereo = analog_fallback_stereo;")
-    ffi = replace_once(ffi, "let mut demod = crate::dsp::FmDemod::new();", "let mut demod = crate::dsp::fm_analog::BroadcastDemod::new(am_mode);")
     ffi = replace_once(ffi, "            let agc_ctrl = AgcController::new(profile.agc_tenths_table, agc_cfg);", """            let mut agc_ctrl = AgcController::new(profile.agc_tenths_table, agc_cfg);
             agc_ctrl.set_analog_only(!self.am_mode && analog_fallback_mode == crate::config::AnalogFallbackMode::AnalogOnly);""")
-    ffi = replace_once(ffi, "                    let analog_mode = analog_fallback_mode;", """                    let analog_mode = analog_fallback_mode;
-                    let fm_agc = agc.clone();""")
-    ffi = replace_once(ffi, "                        let mut last_ps: Option<String> = None;", """                        let mut last_meter = std::time::Instant::now();
-                        let mut last_ps: Option<String> = None;""")
-    ffi = replace_once(ffi, "                                    if hd_owns {\n                                        batch.clear();", """                                    if !hd_owns && last_meter.elapsed() >= std::time::Duration::from_millis(200) {
-                                        last_meter = std::time::Instant::now();
-                                        if let (Some(ctrl), Some(noise)) = (&fm_agc, demod.fm_noise_power()) {
-                                            let rails = payload.iter().filter(|&&x| x <= 1 || x >= 254).count();
-                                            let clipped = rails * 1000 > payload.len();
-                                            if let Ok(mut ctrl) = ctrl.lock() {
-                                                ctrl.observe_fm_noise(noise, clipped);
-                                            }
-                                        }
-                                    }
-                                    if hd_owns {
-                                        batch.clear();""")
+    ffi = replace_once(ffi, "        let analog_enabled = analog_runtime_enabled;\n", "")
+    begin = ffi.index("        let analog_thread = if analog_enabled {")
+    end = ffi.index("        self.session = Some(session);", begin)
+    ffi = ffi[:begin] + """        let analog_thread = analog_rx.map(|rx| {
+            let handoff = self.analog_handoff.clone();
+            let evt_tx = evt_tx.clone();
+            let fm_agc = agc.clone();
+            let am_mode = self.am_mode;
+            std::thread::spawn(move || {
+                let mut demod = crate::dsp::fm_analog::BroadcastDemod::new(am_mode);
+                demod.set_audio_enabled(analog_sink.is_some());
+                demod.set_stereo_enabled(analog_fallback_stereo);
+                demod.set_rds_enabled(decode_rds);
+                let mut batch = Vec::with_capacity(2048);
+                let mut last_meter = std::time::Instant::now();
+                let mut last_ps = None;
+                let mut last_rt = None;
+                while let Ok(payload) = rx.recv() {
+                    // Keep the demodulator running across the HD audio handoff.
+                    let sink = analog_sink.as_ref().filter(|_| {
+                        analog_fallback_mode == crate::config::AnalogFallbackMode::AnalogOnly
+                            || !handoff.suppress_analog(HD_HANDOFF_WINDOW_MS)
+                    });
+                    for pair in payload.chunks_exact(2) {
+                        let i = (pair[0] as f32 - 127.5) / 127.5;
+                        let q = (pair[1] as f32 - 127.5) / 127.5;
+                        if let Some(samples) = demod.push_complex(i, q) {
+                            if sink.is_some() { batch.extend_from_slice(&samples); }
+                        }
+                    }
+                    if let Some(ps) = demod.take_rds_program_service().filter(|ps| Some(ps) != last_ps.as_ref()) {
+                        last_ps = Some(ps.clone());
+                        let _ = evt_tx.send(NrscEvent::RdsProgramService(ps));
+                    }
+                    if let Some(rt) = demod.take_rds_radiotext().filter(|rt| Some(rt) != last_rt.as_ref()) {
+                        last_rt = Some(rt.clone());
+                        let _ = evt_tx.send(NrscEvent::RdsRadioText(rt));
+                    }
+                    if let Some(sink) = sink {
+                        if !batch.is_empty() {
+                            sink.push(&batch);
+                            batch.clear();
+                        }
+                        if last_meter.elapsed() >= std::time::Duration::from_millis(200) {
+                            last_meter = std::time::Instant::now();
+                            if let (Some(ctrl), Some(noise)) = (&fm_agc, demod.fm_noise_power()) {
+                                let rails = payload.iter().filter(|&&x| x <= 1 || x >= 254).count();
+                                let clipped = rails * 1000 > payload.len();
+                                if let Ok(mut ctrl) = ctrl.lock() {
+                                    ctrl.observe_fm_noise(noise, clipped);
+                                }
+                            }
+                        }
+                    }
+                }
+            })
+        });
+
+""" + ffi[end:]
     if ffi.count("direct_sampling: 0,") != 3:
         raise RuntimeError("Upstream direct sampling configuration changed")
     ffi = ffi.replace("                    direct_sampling: 0,", "                    direct_sampling: self.direct_sampling,")

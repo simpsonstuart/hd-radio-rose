@@ -36,6 +36,7 @@ impl BroadcastDemod {
         match self { Self::Fm(d) => Some(d.noise_blend.noise), Self::Am(_) => None }
     }
     pub fn new(am: bool) -> Self { if am { Self::Am(AmDemod::new()) } else { Self::Fm(FmDemod::new()) } }
+    pub fn set_audio_enabled(&mut self, enabled: bool) { if let Self::Fm(d) = self { d.audio_enabled = enabled; } }
     pub fn set_stereo_enabled(&mut self, enabled: bool) { if let Self::Fm(d) = self { d.set_stereo_enabled(enabled); } }
     pub fn set_rds_enabled(&mut self, enabled: bool) { if let Self::Fm(d) = self { d.set_rds_enabled(enabled); } }
     pub fn push_complex(&mut self, i: f32, q: f32) -> Option<[i16;2]> {

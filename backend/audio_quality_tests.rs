@@ -103,6 +103,41 @@ mod audio_quality_tests {
     }
 
     #[test]
+    fn fm_decodes_rds_without_emitting_analog_audio() {
+        let mut chips = Vec::new();
+        let mut sign = 1.0;
+        for group in 0..16 {
+            let segment = group % 4;
+            let pair = &b"ROSE LAB"[2 * segment..2 * segment + 2];
+            let words = [0x524f, segment as u16, 0, u16::from_be_bytes([pair[0], pair[1]])];
+            for (word, offset) in words.into_iter().zip([RDS_OFFSET_A, RDS_OFFSET_B, RDS_OFFSET_C, RDS_OFFSET_D]) {
+                let payload = u32::from(word) << 10;
+                let block = payload | u32::from(rds_syndrome(payload) ^ offset);
+                for shift in (0..26).rev() {
+                    if block & (1 << shift) != 0 { sign = -sign; }
+                    chips.extend([sign, -sign]);
+                }
+            }
+        }
+
+        let mut demod = BroadcastDemod::new(false);
+        demod.set_audio_enabled(false);
+        let rate = f64::from(SDR_SAMPLE_RATE_HZ);
+        let samples_per_chip = rate / (2.0 * f64::from(RDS_BAUD_RATE_BPS));
+        let mut phase = 0.0;
+        let mut station = None;
+        for n in 0..(chips.len() as f64 * samples_per_chip) as usize {
+            let pilot = TAU * 19_000.0 * n as f64 / rate;
+            let chip = chips[(n as f64 / samples_per_chip) as usize];
+            let mpx = 0.09 * pilot.sin() + 0.045 * chip * (3.0 * pilot + 0.4).cos();
+            phase += TAU * 75_000.0 * mpx / rate;
+            assert!(demod.push_complex(phase.cos() as f32, phase.sin() as f32).is_none());
+            if let Some(name) = demod.take_rds_program_service() { station = Some(name); }
+        }
+        assert_eq!(station.as_deref(), Some("ROSE LAB"));
+    }
+
+    #[test]
     fn fm_gain_meter_detects_a_fade_in_raw_iq() {
         let mut demod = BroadcastDemod::new(false);
         demod.set_stereo_enabled(false);

@@ -32,6 +32,25 @@ export function fmChannel(value) {
 }
 export const digitalLocked = s => Boolean(!['noaa','gmrs','dmr'].includes(s?.band) && s?.streaming && s.synced && !s.retuning && s.config?.analog_fallback_mode !== 'analog_only');
 export const hdAvailable = (s, index) => digitalLocked(s) && Boolean(s.station?.programs?.[index]);
+export function nowPlaying(state) {
+  if (!state?.streaming || state.retuning) return {};
+
+  const locked = digitalLocked(state);
+  const index = locked ? state.speaker ?? state.selected ?? 0 : 0;
+  const program = state.programs?.[index] ?? {};
+  const { call_sign: callSign, rds_program_service: programService, rds_radiotext: radioText } = state.station ?? {};
+  const rds = (state.band ?? 'fm') === 'fm' && state.config?.analog_fallback_rds_enabled !== false;
+  const rdsName = rds ? programService : undefined;
+  const stationName = locked ? callSign || rdsName : rdsName || callSign;
+  const { cover, logo, logo_source } = program;
+
+  if (!locked) return { stationName, title: rds ? radioText : undefined, logo, logo_source };
+  if (index === 0 && rds && radioText && (!program.title || !program.fresh)) {
+    return { stationName, title: radioText, cover, logo, logo_source };
+  }
+  return { ...program, stationName, stale: Boolean(program.title && !program.fresh) };
+}
+
 export function groupPlays(entries) {
   const groups = new Map();
   for (const entry of entries) {

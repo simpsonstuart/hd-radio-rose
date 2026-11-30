@@ -9,7 +9,7 @@ test('SAME banner and county selector template compiles', () => {
   compile(SameAlerts.template, { onError: e => errors.push(e.message) });
   assert.deepEqual(errors, []);
 });
-import { tabs, layoutRead, groupPlays, media, recordingUrl, formatFrequency, fmChannel, digitalLocked, hdAvailable, receiverStatus, stepManualGain } from '../model.js';
+import { tabs, layoutRead, groupPlays, media, recordingUrl, formatFrequency, fmChannel, digitalLocked, hdAvailable, receiverStatus, stepManualGain, nowPlaying } from '../model.js';
 
 test('manual gain arrows move between tuner steps and respect endpoints', () => {
   const rtl = { primary_gain_steps_tenths: [0, 166, 197, 207, 496] };
@@ -50,6 +50,35 @@ test('native interface template compiles', () => {
   compile(template, { onError: e => errors.push(e.message) });
   assert.deepEqual(errors, []);
 });
+
+test('FM metadata follows HD lock and uses RDS for the analog program', () => {
+  const state = {
+    band: 'fm', streaming: true, synced: true, selected: 0,
+    config: { analog_fallback_mode: 'digital_only', analog_fallback_rds_enabled: true },
+    station: { call_sign: 'WTEST-HD', rds_program_service: 'WTEST', rds_radiotext: 'Analog track' },
+    programs: [
+      { title: 'Digital track', artist: 'HD artist', cover: '/cover.png', logo: '/logo.png', fresh: true },
+      { title: '', logo: '/hd2.png', fresh: false },
+    ],
+  };
+  assert.equal(nowPlaying(state).title, 'Digital track');
+  assert.equal(nowPlaying(state).cover, '/cover.png');
+  const stale = { ...state, programs: [{ ...state.programs[0], fresh: false }] };
+  assert.equal(nowPlaying(stale).title, 'Analog track');
+  assert.equal(nowPlaying(stale).artist, undefined);
+  assert.equal(nowPlaying({ ...state, speaker: 1 }).title, '');
+  const faded = nowPlaying({ ...state, synced: false, speaker: 1, stale: true });
+  assert.equal(faded.title, 'Analog track');
+  assert.equal(faded.stationName, 'WTEST');
+  assert.equal(faded.logo, '/logo.png');
+  assert.equal(faded.cover, undefined);
+  assert.equal(faded.stale, undefined);
+  assert.equal(nowPlaying({ ...state, band: 'am', synced: false }).title, undefined);
+  assert.deepEqual(nowPlaying({ ...state, retuning: true }), {});
+  const disabled = { ...state, config: { analog_fallback_rds_enabled: false }, synced: false };
+  assert.equal(nowPlaying(disabled).title, undefined);
+});
+
 test('layout tolerates corrupt, duplicate or missing sections', () => {
   for (const value of ['bad json', 'null', '["Listen","Listen"]', '[]']) {
     assert.deepEqual(layoutRead({ getItem: () => value }), tabs);
