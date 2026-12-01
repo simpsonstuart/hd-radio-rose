@@ -118,6 +118,12 @@ control bits let the decoder retain synchronization through a damaged audio
 header and resume when valid audio returns. An unrecognizable control word in
 the primary FM frame triggers reacquisition.
 
+FM soft decisions are weighted per data carrier. The median error of the
+carrier's frequency partition stabilizes that weight, so localized interference
+has less influence on the remaining carriers. FM acquisition also rejects a
+dominant steady tone in the timing search. The decoder measures MER on the
+equalized symbols and uses the original I/Q for the payload FFT.
+
 Analog FM uses the same **Automatic (signal search)** setting. Choose **Analog only**
 to listen to FM with the HD decoder off, or **Automatic HD / analog** to give HD
 priority when it returns.

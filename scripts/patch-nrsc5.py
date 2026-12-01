@@ -4,6 +4,7 @@ This private event is not the proposed upstream API. Keep C and Rust payloads
 in sync; pointers are borrowed only for the synchronous callback duration.
 """
 from pathlib import Path
+import re
 import sys
 
 
@@ -70,6 +71,53 @@ def patch_fm_frame_control(root):
     source.write_text(text, encoding='utf-8')
 
 
+def patch_fm_soft_bits(text, backend):
+    anchor = 'void sync_process_fm(sync_t *st)'
+    text = replace_once(text, anchor,
+                        (backend / 'fm_soft_bits.c').read_text(encoding='utf-8') + '\n' + anchor)
+    begin = text.index('        // Calculate modulation error')
+    end = text.index('        st->error_lb += error_lb;', begin)
+    text = text[:begin] + '''        float weights[FFT_FM];
+        const float error_lb = rose_fm_carrier_weights(st, LB_START, partitions_per_band, weights);
+        const float error_ub = rose_fm_carrier_weights(st, UB_END - partitions_per_band * PARTITION_WIDTH_FM,
+                                                      partitions_per_band, weights);
+
+''' + text[end:]
+    begin = text.index('        // Soft demod based on MER for each sideband')
+    end = text.index('        int8_t buffer_pm[PM_BLOCK_SIZE];', begin)
+    text = text[:begin] + text[end:]
+
+    # Keep the PM, PX1 and PX2 interleaver order. Looking up the exact carrier
+    # also fixes upper PX2 using the lower sideband's confidence multiplier.
+    text, replacements = re.subn(
+        r'(?m)^([ ]+)c = st->buffer\[([^\n\]]+)\]\[n\];\n'
+        r'\1(buffer_(?:pm|px[12])\[out_\w+\+\+\]) = demod\(crealf\(c\), mult_(?:lb|ub)\);\n'
+        r'\1\3 = demod\(cimagf\(c\), mult_(?:lb|ub)\);',
+        r'\1const unsigned int carrier = \2;\n'
+        r'\1c = st->buffer[carrier][n];\n'
+        r'\1\3 = demod(crealf(c), weights[carrier]);\n'
+        r'\1\3 = demod(cimagf(c), weights[carrier]);',
+        text,
+    )
+    if replacements != 8:
+        raise RuntimeError('nrsc5 changed; expected eight FM soft-decision loops')
+    return text
+
+
+def patch_fm_acquisition(root, backend):
+    source = root / 'src/acquire.c'
+    text = source.read_text(encoding='utf-8')
+    anchor = 'void acquire_process(acquire_t *st)'
+    text = replace_once(text, anchor,
+                        (backend / 'fm_acquisition.c').read_text(encoding='utf-8') + '\n' + anchor)
+    anchor = '        memset(st->sums, 0, sizeof(float complex) * st->fftcp);'
+    text = replace_once(text, anchor, '''        if (st->mode == NRSC5_MODE_FM)
+            rose_fm_remove_acquisition_tone(st->buffer, st->fftcp * (ACQUIRE_SYMBOLS + 1));
+
+''' + anchor)
+    source.write_text(text, encoding='utf-8')
+
+
 def patch(root, backend=None):
     root = Path(root)
     backend = Path(backend or Path(__file__).resolve().parents[1] / 'backend')
@@ -112,8 +160,9 @@ def patch(root, backend=None):
     text = replace_once(text, '        decode_push_pl_pu_s_t(', '''        if (st->bc % 4 == 0) rose_constellation_am(st, primary_index);
 
         decode_push_pl_pu_s_t(''')
-    source.write_text(text, encoding='utf-8')
+    source.write_text(patch_fm_soft_bits(text, backend), encoding='utf-8')
 
+    patch_fm_acquisition(root, backend)
     patch_fm_frame_control(root)
 
 

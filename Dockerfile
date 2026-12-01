@@ -75,7 +75,7 @@ RUN git init nrsc5 && cd nrsc5 \
 # Keep the upstream HDC-patched FAAD2 build (ordinary distro FAAD cannot decode HDC).
 # Scalar nrsc5 is portable; do not use the upstream ARM32 NEON compiler flags.
 COPY scripts/patch-nrsc5.py /build/patch-nrsc5.py
-COPY backend/constellation.c /build/backend/constellation.c
+COPY backend/constellation.c backend/fm_acquisition.c backend/fm_soft_bits.c /build/backend/
 RUN python3 /build/patch-nrsc5.py /src/nrsc5 /build/backend
 RUN cmake -S nrsc5 -B /build/nrsc5 -DCMAKE_BUILD_TYPE=Release \
     -DBUILD_CLI=OFF -DUSE_STATIC=OFF -DUSE_SSE=OFF -DUSE_NEON=OFF \
@@ -85,12 +85,16 @@ RUN cmake -S nrsc5 -B /build/nrsc5 -DCMAKE_BUILD_TYPE=Release \
     && cp /build/nrsc5/src/libnrsc5.so /src/studio/bin/libnrsc5.so
 COPY scripts/test-constellation.c /build/test-constellation.c
 COPY scripts/test-nrsc5-lock.c /build/test-nrsc5-lock.c
+COPY scripts/test-nrsc5-fm-reception.c /build/test-nrsc5-fm-reception.c
 RUN cc -std=c11 -Wall -Wextra -Werror -I/src/nrsc5/include -I/src/nrsc5/src \
     -I/build/nrsc5/src -I/build/backend /build/test-constellation.c -lm -o /build/test-constellation \
     && /build/test-constellation
 RUN cc -std=c11 -I/src/nrsc5/include -I/src/nrsc5/src -I/build/nrsc5/src \
     /build/test-nrsc5-lock.c /src/nrsc5/src/frame.c /src/nrsc5/src/rs_init.c /src/nrsc5/src/rs_decode.c \
     -o /build/test-nrsc5-lock && /build/test-nrsc5-lock
+RUN cc -std=c11 -Wall -Wextra -Werror -I/src/nrsc5/include -I/src/nrsc5/src \
+    -I/build/nrsc5/src -I/build/backend /build/test-nrsc5-fm-reception.c -lm -o /build/test-nrsc5-fm-reception \
+    && /build/test-nrsc5-fm-reception
 COPY scripts/patch-studio.py scripts/build-rds-replay.py scripts/test-rds-replay.py /build/scripts/
 COPY backend/ /build/backend/
 RUN python3 /build/scripts/build-rds-replay.py /src/studio/src/dsp/fm_analog.rs /build/rds-replay.rs \
