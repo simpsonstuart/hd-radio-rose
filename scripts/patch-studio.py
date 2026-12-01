@@ -301,6 +301,26 @@ def patch(root, adapter=None):
     app = replace_once(app, "        let mut app = Self {", "        let mut app = Self {\n            am_band: false, am_frequency: 1.0, fm_frequency: 101.1, am_converter: true, am_direct_sampling: 0, dmr_band: false, dmr_hz: 446_000_000, dmr_slot: 1, gmrs_band: false, gmrs_channel: 1, wx_band: false, wx_speech: true, wx_frequency: 162.400, wx_session: None,")
     app = replace_once(app, "pub fn new(cc: &eframe::CreationContext<'_>) -> Self {",
                        "pub fn new(ctx: &egui::Context) -> Self {")
+    app = replace_once(app, '''                        self.app_state.nrsc5_status = format!(
+                            "retuned to {:.1} MHz (HD{})",
+                            self.app_state.frequency_mhz,
+                            self.app_state.selected_program + 1
+                        );''', '''                        let tuned_mhz = self.app_state.frequency_mhz;
+                        self.app_state.nrsc5_status = if self.config.analog_fallback_mode == crate::config::AnalogFallbackMode::AnalogOnly {
+                            self.start_requested_at = None;
+                            format!("retuned to {tuned_mhz:.1} MHz (analog)")
+                        } else {
+                            format!("retuned to {tuned_mhz:.1} MHz (HD{})", self.app_state.selected_program + 1)
+                        };''')
+    app = replace_once(app, '''                self.app_state.nrsc5_status = format!(
+                    "started {mhz:.1} MHz HD{}; waiting for sync...",
+                    program + 1
+                );''', '''                self.app_state.nrsc5_status = if self.config.analog_fallback_mode == crate::config::AnalogFallbackMode::AnalogOnly {
+                    self.start_requested_at = None;
+                    format!("started {mhz:.1} MHz (analog)")
+                } else {
+                    format!("started {mhz:.1} MHz HD{}; waiting for sync...", program + 1)
+                };''')
     app = app.replace("&cc.egui_ctx", "ctx")
     # Docker enables eframe/glow, which changes the App shutdown signature.
     # The headless runner has no GL context; retain upstream cleanup unchanged.
@@ -438,7 +458,9 @@ fn csv_field(s: &str) -> String {
     begin = soapy.index("        // Sample rate first")
     end = soapy.index("        self.device\n            .set_sample_rate", begin)
     soapy = soapy[:begin] + '''        // Capture at a hardware-safe rate, then resample before DSP.
-        let (device_rate, resample) = capture_rate_plan(&self.driver, cfg.sample_rate_sps as f64);
+        let (device_rate, resample) = capture_rate_plan(
+            &self.driver, cfg.sample_rate_sps as f64, self.remote_capture_rate,
+        );
         eprintln!("[sdr] driver={} capture={} sps decoder={} sps resample={}",
             self.driver, device_rate, cfg.sample_rate_sps, resample.is_some());
 ''' + soapy[end:]
@@ -460,15 +482,29 @@ fn csv_field(s: &str) -> String {
 ''' + anchor)
     soapy += "\n" + (adapter / "soapy_rates.rs").read_text(encoding="utf-8")
     soapy += "\n" + (adapter / "soapy_stream.rs").read_text(encoding="utf-8")
-    soapy = replace_once(soapy, "        let device = Device::new(args).map_err(", """        let (device_args, stream_protocol) = split_remote_protocol(args);
+    soapy = replace_once(soapy, "        let device = Device::new(args).map_err(", """        let (device_args, stream_protocol, lower_remote_rate) = split_remote_options(args)?;
         let device = Device::new(device_args).map_err(""")
-    soapy = replace_once(soapy, "    stop_flag: AtomicBool,", "    stream_protocol: Option<&'static str>,\n    stop_flag: AtomicBool,")
+    soapy = replace_once(soapy, "    stop_flag: AtomicBool,", "    stream_protocol: Option<&'static str>,\n    remote_capture_rate: Option<f64>,\n    stop_flag: AtomicBool,")
     soapy = replace_once(soapy, "            stop_flag: AtomicBool::new(false),",
-                        "            stream_protocol,\n            stop_flag: AtomicBool::new(false),")
-    soapy = replace_once(soapy, "        let resample_plan = self.resample_rates", """        let stream_args = match self.stream_protocol {
-            Some("tcp") => "remote:prot=tcp",
-            Some("udp") => "remote:prot=udp",
-            _ => "",
+                        "            stream_protocol,\n            remote_capture_rate: lower_remote_rate.then_some(960_000.0),\n            stop_flag: AtomicBool::new(false),")
+    anchor = "    /// Soapy driver key for this device"
+    soapy = replace_once(soapy, anchor, '''    pub fn use_remote_analog_fm_rate(&mut self) {
+        if self.driver == "rtlsdr" {
+            self.remote_capture_rate = Some(REMOTE_ANALOG_FM_RATE);
+        }
+    }
+
+''' + anchor)
+    soapy = replace_once(soapy, "        let resample_plan = self.resample_rates", """        let stream_args = || {
+            let mut args = Args::new();
+            if let Some(protocol) = self.stream_protocol {
+                args.set("remote:prot", protocol);
+            }
+            if self.remote_capture_rate == Some(REMOTE_ANALOG_FM_RATE) {
+                // The default 256 KiB block would wait 437 ms for samples at 300 kS/s.
+                args.set("bufflen", "32768");
+            }
+            args
         };
         if let Some(protocol) = self.stream_protocol {
             eprintln!("[sdr] SoapyRemote I/Q protocol: {protocol}");
@@ -478,7 +514,7 @@ fn csv_field(s: &str) -> String {
         anchor = f".rx_stream::<Complex<{sample_type}>>(&[CH])"
         if soapy.count(anchor) != count:
             raise RuntimeError(f"Upstream Soapy {sample_type} stream setup changed")
-        soapy = soapy.replace(anchor, f".rx_stream_args::<Complex<{sample_type}>, _>(&[CH], stream_args)")
+        soapy = soapy.replace(anchor, f".rx_stream_args::<Complex<{sample_type}>, _>(&[CH], stream_args())")
     # HackRF has no hardware AGC switch; manual gain itself is supported.
     begin = soapy.index("            self.device\n                .set_gain_mode(RX, CH, false)")
     end = soapy.index("\n\n", begin)
@@ -538,7 +574,13 @@ fn csv_field(s: &str) -> String {
     soapy = replace_once(soapy, """        let serial = device
             .hardware_info()
             .ok()
-            .and_then(|info| info.get("serial").map(String::from));""", """        let hardware_info = device.hardware_info().ok();
+            .and_then(|info| info.get("serial").map(String::from));""", """        if lower_remote_rate && driver != "rtlsdr" {
+            return Err(SdrError::SoapyCall {
+                func: "open",
+                detail: "960 kS/s capture requires a remote RTL-SDR".into(),
+            });
+        }
+        let hardware_info = device.hardware_info().ok();
         let serial = hardware_info.as_ref().and_then(|info| info.get("serial")).map(String::from);
         let mut manual_gain_steps: Vec<i32> = hardware_info.as_ref()
             .and_then(|info| info.get("rose_tuner_gains_tenths"))
@@ -723,9 +765,9 @@ fn csv_field(s: &str) -> String {
         Some(serde_json::json!({
             "rms_dbfs": level.map(|v| v.rms_dbfs),
             "rail_percent": level.map(|v| v.rail_percent),
-            "decoder_dropped_blocks": bus.decoder_drops(),
-            "decoder_queue_peak_blocks": bus.decoder_queue_peak(),
-            "decoder_queue_capacity_blocks": crate::iq_input::HD_QUEUE_BLOCKS,
+            "decoder_dropped_blocks": self.session.as_ref().map(|_| bus.decoder_drops()),
+            "decoder_queue_peak_blocks": self.session.as_ref().map(|_| bus.decoder_queue_peak()),
+            "decoder_queue_capacity_blocks": self.session.as_ref().map(|_| crate::iq_input::HD_QUEUE_BLOCKS),
             "decoder_rate_hz": crate::iq_input::DECODER_SAMPLE_RATE,
             "reported_capture_rate_hz": sdr.reported_capture_rate(),
             "analog_dropped_blocks": bus.analog_drops(),
@@ -843,12 +885,40 @@ fn map_sdrplay_gain_to_ifgr(""")
     ffi = replace_once(ffi, "        let analog_rx = if analog_runtime_enabled {\n            Some(bus.subscribe(64))", """        let decode_rds = !self.am_mode && analog_fallback_rds_enabled;
         let analog_rx = if analog_runtime_enabled || decode_rds {
             Some(bus.subscribe_analog(64))""")
+    ffi = replace_once(ffi, "    pub fn is_streaming(&self) -> bool {\n        self.session.is_some()",
+                       "    pub fn is_streaming(&self) -> bool {\n        self.sdr.is_some()")
+    ffi = replace_once(ffi, '''    /// Whether the shared decode pipeline is up. `true` between
+    /// `start_piped` and `stop`. Recording / speaker-switch / play-log
+    /// gates that just care "is the system running" use this rather
+    /// than `is_decoding`, which is per-subchannel.''', '''    /// Whether a receiver stream has been started, including analog-only streams.''')
+    hd_guard = "        if !self.is_streaming() {"
+    if ffi.count(hd_guard) != 2:
+        raise RuntimeError("Upstream HD speaker/recorder guards changed")
+    ffi = ffi.replace(hd_guard, "        if self.session.is_none() {")
+    ffi = replace_once(ffi, "        let had_session = self.session.is_some();",
+                       "        let was_streaming = self.is_streaming();")
+    ffi = replace_once(ffi, "        if had_session {", "        if was_streaming {")
+    anchor = "        // Pick the backend based on transport:"
+    ffi = replace_once(ffi, anchor, '''        let analog_only = analog_fallback_mode == crate::config::AnalogFallbackMode::AnalogOnly;
+
+''' + anchor)
+    ffi = replace_once(ffi, "                let soapy = crate::sdr::SoapySdr::open(sdr_args)?;", """                let mut soapy = crate::sdr::SoapySdr::open(sdr_args)?;
+                if analog_only && !self.am_mode && transport == SdrTransport::SoapyRemote {
+                    soapy.use_remote_analog_fm_rate();
+                }""")
+    ffi = replace_once(ffi, "        let session = self.spawn_session(&bus, frequency_mhz)?;", """        let session = if analog_only {
+            None
+        } else {
+            Some(self.spawn_session(&bus, frequency_mhz)?)
+        };""")
+    ffi = replace_once(ffi, "(self.speaker_router.as_ref(), session.rings.as_ref())",
+                       "(self.speaker_router.as_ref(), session.as_ref().and_then(|s| s.rings.as_ref()))")
     ffi = ffi.replace('center_freq_hz: (frequency_mhz * 1_000_000.0) as u32,', 'center_freq_hz: (frequency_mhz as f64 * 1_000_000.0).round() as u32 + self.converter_hz,')
     if ffi.count("sample_rate_sps: 1_488_375,") != 2:
         raise RuntimeError("Upstream NRSC-5 input rates changed")
     ffi = ffi.replace("sample_rate_sps: 1_488_375,", "sample_rate_sps: crate::iq_input::DECODER_SAMPLE_RATE,")
     ffi = replace_once(ffi, "            let agc_ctrl = AgcController::new(profile.agc_tenths_table, agc_cfg);", """            let mut agc_ctrl = AgcController::new(profile.agc_tenths_table, agc_cfg);
-            agc_ctrl.set_analog_only(!self.am_mode && analog_fallback_mode == crate::config::AnalogFallbackMode::AnalogOnly);""")
+            agc_ctrl.set_analog_only(!self.am_mode && analog_only);""")
     ffi = replace_once(ffi, "        let analog_enabled = analog_runtime_enabled;\n", "")
     begin = ffi.index("        let analog_thread = if analog_enabled {")
     end = ffi.index("        self.session = Some(session);", begin)
@@ -908,6 +978,7 @@ fn map_sdrplay_gain_to_ifgr(""")
         });
 
 """ + ffi[end:]
+    ffi = replace_once(ffi, "        self.session = Some(session);", "        self.session = session;")
     if ffi.count("direct_sampling: 0,") != 3:
         raise RuntimeError("Upstream direct sampling configuration changed")
     ffi = ffi.replace("                    direct_sampling: 0,", "                    direct_sampling: self.direct_sampling,")

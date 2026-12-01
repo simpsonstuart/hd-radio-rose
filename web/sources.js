@@ -8,7 +8,7 @@ export default {
   emits: ['selected-source'],
   setup(_props,{emit}) {
     const registry = ref(null), error = ref(''), busy = ref(false), expanded = ref(false);
-    const empty = () => ({id:'',name:'',kind:'sdr',location:'',antenna:'',purpose:'',connection:{transport:'local_soapy',driver:'rtlsdr',serial:'',host:'',port:1234,stream_protocol:'',device_id:'',tuner:0}});
+    const empty = () => ({id:'',name:'',kind:'sdr',location:'',antenna:'',purpose:'',connection:{transport:'local_soapy',driver:'rtlsdr',serial:'',host:'',port:1234,stream_protocol:'',capture_rate_hz:0,device_id:'',tuner:0}});
     const form = ref(empty());
     let timer, closed = false;
     async function request(path, body) {
@@ -74,6 +74,7 @@ export default {
           <template v-if="form.kind==='sdr'&&form.connection.transport!=='rtl_tcp_remote'"><label>Radio<select v-model="form.connection.driver"><option value="rtlsdr">RTL-SDR</option><option value="hackrf">HackRF</option></select></label><label>Device serial<input v-model="form.connection.serial" required placeholder="Unique hardware serial"></label></template>
           <template v-if="form.connection.transport!=='local_soapy'"><label>Remote hostname / IPv4<input v-model="form.connection.host" required placeholder="192.168.1.50"></label><label v-if="form.kind==='sdr'">Port<input type="number" v-model.number="form.connection.port" min="1" max="65535" required></label></template>
           <label v-if="form.kind==='sdr'&&form.connection.transport==='soapy_remote'">I/Q stream protocol<select v-model="form.connection.stream_protocol"><option value="">SoapyRemote default</option><option value="tcp">TCP</option><option value="udp">UDP</option></select></label>
+          <label v-if="form.kind==='sdr'&&form.connection.transport==='soapy_remote'&&form.connection.driver==='rtlsdr'">I/Q capture rate<select v-model="form.connection.capture_rate_hz"><option :value="0">Default (1.488 MS/s)</option><option :value="960000">960 kS/s (lower bandwidth)</option></select></label>
           <template v-if="form.kind==='hdhomerun'"><label>Device ID<input v-model="form.connection.device_id" required pattern="[0-9A-Fa-f]{8}" maxlength="8" placeholder="Eight hexadecimal digits"></label><label>Tuner number (starts at 0)<input type="number" v-model.number="form.connection.tuner" min="0" max="15" required></label></template>
           <label>Location<input v-model="form.location" maxlength="160"></label><label>Antenna description<input v-model="form.antenna" maxlength="160"></label><label>Purpose<input v-model="form.purpose" maxlength="160" placeholder="Continuous NOAA monitoring"></label>
           <button type="submit" :disabled="busy">Save source</button>

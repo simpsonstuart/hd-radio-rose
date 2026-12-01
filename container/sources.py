@@ -73,6 +73,12 @@ def connection(value, legacy=False, kind='sdr'):
                 raise ValueError('SoapyRemote stream protocol must be UDP or TCP')
             if protocol:
                 result['stream_protocol'] = protocol
+            if driver == 'rtlsdr':
+                capture_rate = value.get('capture_rate_hz', 0)
+                if type(capture_rate) is not int or capture_rate not in (0, 960_000):
+                    raise ValueError('SoapyRemote RTL-SDR capture rate must be default or 960 kS/s')
+                if capture_rate:
+                    result['capture_rate_hz'] = capture_rate
     return result
 
 
@@ -92,6 +98,8 @@ def binding(source):
             result['remote_extra_args'] = f"remote:driver={c['driver']},remote:serial={c['serial']}"
             if 'stream_protocol' in c:
                 result['remote_extra_args'] += f",remote:prot={c['stream_protocol']}"
+            if 'capture_rate_hz' in c:
+                result['remote_extra_args'] += f",rose:capture_rate={c['capture_rate_hz']}"
     return result
 
 
@@ -129,7 +137,7 @@ class Registry:
             if c != s['connection']:
                 raise ValueError('Noncanonical connection')
             identity = ('hdhomerun', c['device_id'], c['tuner']) if s['kind'] == 'hdhomerun' else json.dumps(
-                {key: val for key, val in c.items() if key != 'stream_protocol'}, sort_keys=True)
+                {key: val for key, val in c.items() if key not in ('stream_protocol', 'capture_rate_hz')}, sort_keys=True)
             if identity in identities:
                 raise ValueError('This device or endpoint already belongs to another source')
             identities.add(identity)

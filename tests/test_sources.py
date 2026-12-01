@@ -71,6 +71,21 @@ class RegistryTests(unittest.TestCase):
         self.registry.path.write_text(json.dumps(corrupt))
         with self.assertRaises(ValueError): Registry(Path(self.temp.name))
 
+    def test_remote_rtl_capture_rate_persists_without_changing_device_identity(self):
+        remote = source()
+        remote['connection'].update(transport='soapy_remote', host='radio.lan',
+                                    stream_protocol='tcp', capture_rate_hz=960_000)
+        self.registry.put_source(remote)
+        stored = Registry(Path(self.temp.name)).snapshot()['sources'][0]
+        self.assertEqual(binding(stored)['remote_extra_args'],
+                         'remote:driver=rtlsdr,remote:serial=00000001,remote:prot=tcp,rose:capture_rate=960000')
+        duplicate = {**remote, 'id': 'alias', 'connection': {**remote['connection'], 'capture_rate_hz': 0}}
+        with self.assertRaisesRegex(ValueError, 'already belongs'):
+            self.registry.put_source(duplicate)
+        remote['connection']['capture_rate_hz'] = 744_188
+        with self.assertRaisesRegex(ValueError, 'capture rate'):
+            self.registry.put_source(remote)
+
     def test_worker_ports_paths_and_settings_are_disjoint(self):
         self.registry.put_source(source())
         self.registry.put_source(source('second','00000002'))

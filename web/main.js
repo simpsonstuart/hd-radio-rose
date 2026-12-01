@@ -35,6 +35,7 @@ createApp({
     const current = computed(() => nowPlaying(state.value));
     const station = computed(() => state.value?.station || {});
     const config = computed(() => state.value?.config || {});
+    const isAnalogOnly = computed(() => !isNarrowband.value && config.value.analog_fallback_mode === 'analog_only');
     const weather = computed(() => state.value?.weather?.[weatherIndex.value]);
     const logRows = computed(() => {
       const rows = logView.value === 'top' ? groupPlays(log.value) : [...log.value].reverse();
@@ -238,7 +239,7 @@ createApp({
       weatherTimer.value = setInterval(() => { const n = state.value?.weather?.length || 0; if (weatherPlaying.value && n) weatherIndex.value = (weatherIndex.value + 1) % n; }, 800);
     });
     onUnmounted(() => { closed = true; clearConstellation(); seekCancelled = true; clearTimeout(stateTimer); clearTimeout(scopeTimer); clearInterval(detailsTimer); clearInterval(weatherTimer.value); stopAudio(); });
-    return { isTv, isDmr, isGmrs, isNarrowband, accept, setSource:s=>{sourceKind.value=s.kind||'sdr';}, receiverUrl, isAm, isWeather, weatherChannels, formatFrequency, seeking, seekMessage, tuningDisabled, seek, cancelSeek: () => { seekCancelled = true; }, state, connected, error, pending, active, order, theme, frequency, audioOn, audioStatus, volume,
+    return { isTv, isDmr, isGmrs, isNarrowband, isAnalogOnly, accept, setSource:s=>{sourceKind.value=s.kind||'sdr';}, receiverUrl, isAm, isWeather, weatherChannels, formatFrequency, seeking, seekMessage, tuningDisabled, seek, cancelSeek: () => { seekCancelled = true; }, state, connected, error, pending, active, order, theme, frequency, audioOn, audioStatus, volume,
       player, spectrum, spectrumLive, waterfall, constellation, constellationUpper, constellationFrame, current, station, config, logRows, logView, query, files,
       weatherIndex, weatherPlaying, weather, editPreset, deviceIndex, remoteHost, remotePort, remoteExtra,
       command, tune, step, toggleAudio, audioFailed, destructive, presetEdit, presetSave, selectDevice, applyRemote,
@@ -257,7 +258,7 @@ createApp({
     </aside>
     <main>
       <Sources @selected-source="setSource" :show-alert-settings="isWeather || active==='Settings'" />
-      <header class="page-header"><div><h1>{{isTv?'Television':active}}</h1></div><div v-if="!isTv" class="header-status"><span :class="['dot',{online:digitalLocked(state)}]"></span>{{digitalLocked(state)?'HD signal locked':state?.streaming?(isDmr?'DMR · slot '+state.dmr_slot:isGmrs?'GMRS · NFM':isWeather?'NOAA weather · NFM':'Acquiring signal'):'Receiver idle'}}</div></header>
+      <header class="page-header"><div><h1>{{isTv?'Television':active}}</h1></div><div v-if="!isTv" class="header-status"><span :class="['dot',{online:digitalLocked(state)}]"></span>{{digitalLocked(state)?'HD signal locked':state?.streaming?(isDmr?'DMR · slot '+state.dmr_slot:isGmrs?'GMRS · NFM':isWeather?'NOAA weather · NFM':isAnalogOnly?(isAm?'Analog AM':'Analog FM'):'Acquiring signal'):'Receiver idle'}}</div></header>
       <div v-if="error" class="notice error" role="alert">{{error}}<button @click="error=''" aria-label="Dismiss error">×</button></div>
       <div v-if="!connected" class="notice">The receiver is unavailable. Controls will reconnect automatically.</div>
       <Television v-if="isTv" :state="state?.kind==='hdhomerun'?state:null" :connected="connected" @update-state="accept" />
@@ -283,7 +284,7 @@ createApp({
         </div>
         <div class="tuner-footer">
         <div v-if="!isNarrowband" class="hd-channels" aria-label="HD subchannels"><span :class="['hd-indicator',{lit:connected&&digitalLocked(state)}]" role="status" :aria-label="connected&&digitalLocked(state)?'HD Radio digital signal locked':'HD Radio digital signal unavailable'"><img src="/hd-radio.svg" alt="" aria-hidden="true"></span><div class="hd-options"><button v-for="n in (config.show_hd5_hd8?8:4)" :key="n" :class="{selected:connected&&hdAvailable(state,n-1)&&state.selected===n-1}" :title="hdAvailable(state,n-1)?(station.programs[n-1].short_name || 'Digital channel available'):'No digital service available'" @click="command('SelectProgram',n-1)" :disabled="seeking||pending||!connected||!hdAvailable(state,n-1)">HD{{n}}</button></div></div>
-        <p class="tuner-hint">{{isDmr?'Tune to the transmitting radio’s frequency to receive clear DMR voice.':!state.streaming&&!state.retuning?'Start the receiver to tune or seek.':isGmrs?'Select a channel or repeater input to monitor.':isWeather?'Select a weather channel or seek a broadcast.':digitalLocked(state)?'Select an available HD channel.':'HD channels become available when a digital signal locks.'}}</p>
+        <p class="tuner-hint">{{isDmr?'Tune to the transmitting radio’s frequency to receive clear DMR voice.':!state.streaming&&!state.retuning?'Start the receiver to tune or seek.':isGmrs?'Select a channel or repeater input to monitor.':isWeather?'Select a weather channel or seek a broadcast.':isAnalogOnly?'HD decoding is off in Analog only.':digitalLocked(state)?'Select an available HD channel.':'HD channels become available when a digital signal locks.'}}</p>
         </div>
       </section>
       <p v-if="seeking" class="muted">Seeking stations; recording stops when tuning changes. Keep this page open, or cancel to stay on the current frequency.</p>
@@ -295,23 +296,26 @@ createApp({
           <section class="panel now-playing"><div class="panel-title"><span>ON AIR</span><span>{{isDmr?'DMR · '+formatFrequency(state.frequency,'dmr')+' MHz':isGmrs?'GMRS · '+formatFrequency(state.frequency,'gmrs')+' MHz':isWeather?'NOAA · '+formatFrequency(state.frequency,'noaa')+' MHz':digitalLocked(state)?'HD'+((state.speaker ?? state.selected)+1):state.streaming?(config.analog_fallback_mode==='digital_only'?'Waiting for HD':(isAm?'AM / Analog':'FM / Analog')):'Receiver idle'}}</span></div>
             <div class="track"><div class="cover"><img v-if="current.cover||current.logo" :src="media(current.cover||current.logo)" alt="Broadcast artwork"><span v-else>♫</span></div><div class="track-copy"><p class="eyebrow">{{isDmr?'DMR':isGmrs?'GMRS':isWeather?'NOAA WEATHER RADIO':isAm&&!digitalLocked(state)?'BROADCAST AM':current.stationName||'Waiting for station identification'}}</p><h2>{{isDmr?'Time slot '+state.dmr_slot:isGmrs?(state.streaming?(state.gmrs_channel<=22?'Channel '+state.gmrs_channel:'Repeater input '+(state.gmrs_channel-8)):'Receiver idle'):isWeather?(state.streaming?'Weather broadcast':'Receiver idle'):current.title||(state.streaming?'No program title broadcast':'Receiver idle')}}</h2><p v-if="current.artist">{{current.artist}}</p><small>{{[current.album,current.genre].filter(Boolean).join(' · ')}}</small><p v-if="current.stale" class="muted">Metadata may be stale.</p></div></div>
             <div class="station-message">{{station.slogan||station.message||(isAm?'Station metadata is available when AM HD Radio decodes.':'Station metadata appears as it arrives over the air.')}}</div>
-            <div class="player-bar"><button class="primary" @click="toggleAudio">{{audioOn?'Ⅱ Pause audio':'▶ Listen'}}</button><label>Volume <input v-model="volume" type="range" min="0" max="1" step=".01" aria-label="Browser volume"></label><small>{{audioStatus}}</small><button :class="{recording:state.recording}" @click="command(state.recording?'StopRecording':'StartRecording')" :disabled="isNarrowband||pending||!state.streaming">{{state.recording?'■ Stop recording':'● Record'}}</button></div>
+            <div class="player-bar"><button class="primary" @click="toggleAudio">{{audioOn?'Ⅱ Pause audio':'▶ Listen'}}</button><label>Volume <input v-model="volume" type="range" min="0" max="1" step=".01" aria-label="Browser volume"></label><small>{{audioStatus}}</small><button :class="{recording:state.recording}" @click="command(state.recording?'StopRecording':'StartRecording')" :disabled="isNarrowband||isAnalogOnly||pending||!state.streaming">{{state.recording?'■ Stop recording':'● Record'}}</button></div>
             <label v-if="isWeather" class="check"><input type="checkbox" :checked="state.weather_speech" :disabled="pending || seeking || !connected" @change="command('SetWeatherSpeech',$event.target.checked)">AI speech cleanup (all listeners)</label>
             <p v-if="state.recording" class="record-note">Recording HD{{state.recording.program+1}} · {{state.recording.seconds}} s. This channel stays fixed when you change what you listen to.</p>
           </section>
           <section class="panel signal">
             <div class="panel-title"><span>SIGNAL QUALITY</span><span>{{({auto:'Automatic',manual:'Manual',hardware_agc:'Hardware AGC'})[state.active_gain_mode||config.gain_mode]}}</span></div>
-            <div class="metric"><span>Lower sideband MER</span><b>{{state.mer_lower==null?'—':db(state.mer_lower)+' dB'}}</b></div>
-            <meter v-if="state.mer_lower!=null" min="0" max="20" low="8" high="12" optimum="20" :value="state.mer_lower"></meter>
-            <div class="metric"><span>Upper sideband MER</span><b>{{state.mer_upper==null?'—':db(state.mer_upper)+' dB'}}</b></div>
-            <meter v-if="state.mer_upper!=null" min="0" max="20" low="8" high="12" optimum="20" :value="state.mer_upper"></meter>
-            <div class="metric"><span>Bit error rate</span><b>{{state.ber?.toExponential(2) ?? '—'}}</b></div>
+            <template v-if="!isAnalogOnly">
+              <div class="metric"><span>Lower sideband MER</span><b>{{state.mer_lower==null?'—':db(state.mer_lower)+' dB'}}</b></div>
+              <meter v-if="state.mer_lower!=null" min="0" max="20" low="8" high="12" optimum="20" :value="state.mer_lower"></meter>
+              <div class="metric"><span>Upper sideband MER</span><b>{{state.mer_upper==null?'—':db(state.mer_upper)+' dB'}}</b></div>
+              <meter v-if="state.mer_upper!=null" min="0" max="20" low="8" high="12" optimum="20" :value="state.mer_upper"></meter>
+              <div class="metric"><span>Bit error rate</span><b>{{state.ber?.toExponential(2) ?? '—'}}</b></div>
+            </template>
             <div class="metric"><span>{{state.primary_gain_element || 'Tuner'}} gain (driver reported)</span><b>{{reportedGain==null?'—':db(reportedGain)+' dB'}}</b></div>
             <template v-if="state.input">
               <div class="metric"><span>I/Q input level</span><b>{{state.input.rms_dbfs==null?'—':db(state.input.rms_dbfs)+' dBFS RMS'}}</b></div>
               <div class="metric"><span>I/Q samples at full scale</span><b>{{state.input.rail_percent==null?'—':state.input.rail_percent.toFixed(2)+'%'}}</b></div>
               <div class="metric"><span>SDR overruns</span><b>{{state.input.sdr_overruns ?? '—'}}</b></div>
-              <div class="metric"><span>Dropped HD I/Q blocks</span><b>{{state.input.decoder_dropped_blocks}}</b></div>
+              <div v-if="state.input.reported_capture_rate_hz!=null" class="metric"><span>SDR capture rate</span><b>{{(state.input.reported_capture_rate_hz / 1000).toLocaleString(undefined,{maximumFractionDigits:1})}} kS/s</b></div>
+              <div v-if="state.input.decoder_dropped_blocks!=null" class="metric"><span>Dropped HD I/Q blocks</span><b>{{state.input.decoder_dropped_blocks}}</b></div>
             <div v-if="state.input.decoder_queue_peak_blocks!=null" class="metric"><span>Peak HD I/Q queue</span><b>{{state.input.decoder_queue_peak_blocks}} / {{state.input.decoder_queue_capacity_blocks}} blocks</b></div>
             <div v-if="state.input.callback_gaps_over_100ms!=null" class="metric"><span>I/Q delivery gaps over 100 ms</span><b>{{state.input.callback_gaps_over_100ms}}</b></div>
               <div class="metric"><span>Dropped analog I/Q blocks</span><b>{{state.input.analog_dropped_blocks ?? '—'}}</b></div>

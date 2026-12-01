@@ -119,7 +119,8 @@ header and resume when valid audio returns. An unrecognizable control word in
 the primary FM frame triggers reacquisition.
 
 Analog FM uses the same **Automatic (signal search)** setting. Choose **Analog only**
-to optimize for FM, or **Automatic HD / analog** to give HD priority when it returns.
+to listen to FM with the HD decoder off, or **Automatic HD / analog** to give HD
+priority when it returns.
 During sustained hiss the app tests one hardware gain step, usually upward if the
 samples have headroom and downward if they show clipping. It keeps the step when
 measured FM noise power falls by at least 25% without more frequent clipping.
@@ -623,13 +624,27 @@ radio driver and serial. Use the same hostname spelling for a given endpoint.
 Remote servers and their network access must already be configured. This does not
 install servers, configure VPNs, or implement TV reception.
 
-For intermittent SoapyRemote audio, compare UDP and TCP on the same station in
-Analog only mode. In **Sources**, stop the receiver session, edit its **I/Q stream
+For intermittent SoapyRemote audio, compare UDP and TCP on the same station with
+the same reception mode and capture rate. In **Sources**, stop the receiver session, edit its **I/Q stream
 protocol**, then restart the session and reception. For the default receiver
 using legacy settings, add `remote:prot=tcp` or `remote:prot=udp` to **Extra Soapy
 arguments** in **Settings**, keeping any existing driver and serial arguments.
 SoapyRemote uses a separate negotiated data connection for the I/Q stream.
 [SoapyRemote stream setup](https://github.com/pothosware/SoapyRemote/blob/soapy-remote-0.5.2/client/Streaming.cpp#L120-L289)
+
+In FM **Analog only**, SoapyRemote RTL-SDR sources capture at 300 kS/s
+(about 4.8 Mbps of raw I/Q before network overhead). ROSE still decodes FM stereo
+and RDS according to your settings. **SDR capture rate** in Signal Quality shows
+the hardware rate. The narrower capture limits the usable spectrum around the tuned
+frequency. Switching to an HD-capable mode uses the source's configured capture rate again.
+
+If a remote RTL-SDR repeatedly overruns, try **I/Q capture rate → 960 kS/s**
+in its source settings. For the default receiver using legacy settings, append
+`rose:capture_rate=960000` to **Extra Soapy arguments**. This reduces I/Q stream
+bandwidth by about 35% and narrows the usable spectrum span. ROSE resamples to
+1,488,375 samples/s before decoding. In Signal Quality, check that the reported
+capture rate is 960 kS/s, I/Q delivery is near the decoder rate, and overruns
+stop increasing.
 
 SoapyRemote playback targets a 160 ms PCM reserve at startup and after underruns,
 with a 400 ms queue cap. In **Signal Quality**, increasing PCM underruns means
